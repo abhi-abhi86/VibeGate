@@ -8,6 +8,9 @@ on:
 jobs:
   vibegate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v4
 
@@ -28,5 +31,11 @@ jobs:
       - name: Run VibeGate CI scan
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: vibegate scan --all --ci
+        run: vibegate scan --all --deps --ci --sarif vibegate.sarif --sbom sbom.json --report-md vibegate-report.md
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vibegate.sarif
 
