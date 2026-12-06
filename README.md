@@ -100,12 +100,18 @@ vibegate scan /path/to/file.py
 vibegate scan
 vibegate scan --push
 
-# Include dependency/library CVE scanning (OSV-Scanner)
-vibegate scan --all --deps
+# Include dependency/library CVE scanning (OSV-Scanner) & CycloneDX 1.5 SBOM export
+vibegate scan --all --deps --sbom sbom.json
 
-# CI mode + JSON, Markdown, and SARIF 2.1.0 exports
+# CI mode + JSON, Markdown, HTML, PDF, CSV, PR comment, Triage, and SARIF 2.1.0 exports
 vibegate scan --all --ci --json
-vibegate scan --all --output vibegate-report.json --report-md report.md --sarif vibegate.sarif
+vibegate scan --all --output vibegate-report.json --report-md report.md --report-html team.html --report-pdf report.pdf --report-pr pr.md --sarif vibegate.sarif
+
+# Authorized Purple-Team offensive probes + Two-Account BOLA/IDOR replay + deep browser storage check
+vibegate audit https://staging.yoursite.com --purple-team --cookie "session=userA" --cookie-b "session=userB" --deep-browser
+
+# Combine live website audit with backend source code + webhook alerts
+vibegate audit https://yoursite.com --code /path/to/repo --notify-webhook https://hooks.slack.com/services/...
 
 # List all built-in cybersecurity rules
 vibegate rules
@@ -131,7 +137,21 @@ Paste any domain you own or are authorized to test (`.com`, `.in`, `.app`, etc.)
 - **Security Headers & CORS**: `Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`, version disclosure, and wildcard CORS (`*`).
 - **Cookies & Sessions**: `Set-Cookie` flags missing `HttpOnly`, `Secure`, or `SameSite`.
 - **Public Exposures**: checks for accidentally exposed `/.env`, `/.git/HEAD`, `/.DS_Store`, `/phpinfo.php`, and `/openapi.json`.
-- **HTML & JS Bundles**: passively inspects linked same-origin `<script src="...">` bundles for leaked API keys, debug traces, and POST forms missing CSRF tokens.
+- **HTML & JS Bundles**: passively inspects linked same-origin `<script src="...">` bundles for leaked API keys, source maps, debug traces, and POST forms missing CSRF tokens.
+- **Complete Site Data & Hydration Inspection**: extracts SSR hydration payloads (`__NEXT_DATA__`, `__NUXT__`, `__INITIAL_STATE__`), client-side DOM/postMessage sinks, user data collection forms, third-party domains (with SRI checks), and optional `--deep-browser` Playwright `localStorage`/`sessionStorage` inspection.
+- **Safe Purple-Team Mode (`--purple-team`)**: opt-in non-destructive offensive probes for authorized targets — reflected XSS canary, open redirect, Host header reflection, reverse-proxy ACL bypass (`X-Original-URL`), unauthenticated API JSON exposure, and **Two-Account BOLA/IDOR Replay** (`--header-b` / `--cookie-b`).
+- **Developer Superpower & User Safety Reports**: ranks top fixes by blast radius (attack chains broken) with stack-aware copy-paste patches, includes a plain-English **User Safety Card**, **Acknowledged / Suppressed Risks Audit Trail**, and supports `--report-triage`, `--report-pr`, `--sbom` (CycloneDX 1.5), `--recheck`, `--timeout`, `--max-routes`, `--private` (Privacy Mode), and `--notify-webhook`.
+
+## Docker & GitHub Actions
+
+Run VibeGate in Docker with all deterministic scanners pre-installed:
+
+```bash
+docker build -t vibegate .
+docker run --rm -v "$(pwd):/repo" vibegate scan /repo --all --ci --sarif /repo/vibegate.sarif --sbom /repo/sbom.json
+```
+
+Or use the included [action.yml](./action.yml) and [.github/workflows/vibegate.yml](./.github/workflows/vibegate.yml) to upload SARIF findings directly to **GitHub Code Scanning**.
 
 ## What VibeGate Detects
 
