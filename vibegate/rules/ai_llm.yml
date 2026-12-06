@@ -1,0 +1,134 @@
+rules:
+  - id: vibegate.ai.llm-output-to-exec-python
+    patterns:
+      - pattern-either:
+          - pattern: eval($LLM.choices[0].message.content, ...)
+          - pattern: exec($LLM.choices[0].message.content, ...)
+          - pattern: os.system($LLM.choices[0].message.content)
+          - pattern: subprocess.run($LLM.choices[0].message.content, ..., shell=True, ...)
+          - pattern: eval($RESP.text, ...)
+          - pattern: exec($RESP.text, ...)
+    message: "Prompt Injection -> RCE: LLM model output is executed directly with eval/exec/shell."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: critical
+      confidence: high
+      cwe: "CWE-94: Improper Control of Generation of Code"
+      remediation: "Never pass LLM output to eval/exec/shell=True. Use a strict JSON schema and an explicit allowlist of safe functions."
+
+  - id: vibegate.ai.llm-output-to-exec-js
+    patterns:
+      - pattern-either:
+          - pattern: eval($LLM.choices[0].message.content)
+          - pattern: new Function($LLM.choices[0].message.content)
+          - pattern: child_process.exec($LLM.choices[0].message.content, ...)
+    message: "Prompt Injection -> RCE: LLM model output is executed directly in JavaScript."
+    languages: [javascript, typescript]
+    severity: ERROR
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: critical
+      confidence: high
+      cwe: "CWE-94: Improper Control of Generation of Code"
+      remediation: "Never pass LLM output to eval/Function/exec. Parse structured JSON and dispatch to allowlisted handlers."
+
+  - id: vibegate.ai.llm-output-to-sql
+    patterns:
+      - pattern-either:
+          - pattern: $CUR.execute(f"...{$LLM.choices[0].message.content}...")
+          - pattern: $CUR.execute(f"...{$RESP.text}...")
+          - pattern: $DB.execute(f"...{$LLM.choices[0].message.content}...")
+    message: "Prompt Injection -> SQL Injection: LLM output interpolated directly into SQL query."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: critical
+      confidence: high
+      cwe: "CWE-89: SQL Injection via LLM Output"
+      remediation: "Validate LLM-generated values against an allowlist and always use parameterized SQL queries."
+
+  - id: vibegate.ai.llm-output-to-ssrf
+    patterns:
+      - pattern-either:
+          - pattern: requests.get($LLM.choices[0].message.content, ...)
+          - pattern: requests.post($LLM.choices[0].message.content, ...)
+          - pattern: httpx.get($LLM.choices[0].message.content, ...)
+          - pattern: urllib.request.urlopen($LLM.choices[0].message.content, ...)
+          - pattern: requests.get($RESP.text, ...)
+    message: "Prompt Injection -> SSRF: LLM-controlled URL passed directly to outbound HTTP client (can pivot to 169.254.169.254 / internal network)."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: access_control
+      vibegate_severity: high
+      confidence: high
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      remediation: "Validate AI-supplied URLs with an allowlist and block private/link-local IPs before fetching."
+
+  - id: vibegate.ai.llm-output-to-xss
+    patterns:
+      - pattern-either:
+          - pattern: mark_safe($LLM.choices[0].message.content)
+          - pattern: Markup($LLM.choices[0].message.content)
+          - pattern: mark_safe($RESP.text)
+          - pattern: Markup($RESP.text)
+    message: "Prompt Injection -> XSS: Unescaped LLM output rendered as trusted HTML."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: high
+      confidence: high
+      cwe: "CWE-79: Cross-Site Scripting (XSS)"
+      remediation: "Escape LLM output as plain text or sanitize rendered HTML/Markdown with a strict allowlist (e.g., bleach/DOMPurify)."
+
+  - id: vibegate.ai.llm-output-to-fs-write
+    patterns:
+      - pattern-either:
+          - pattern: os.remove($LLM.choices[0].message.content)
+          - pattern: shutil.rmtree($LLM.choices[0].message.content)
+          - pattern: open($LLM.choices[0].message.content, "w", ...)
+    message: "Prompt Injection -> Arbitrary File Write/Delete: LLM output controls filesystem path."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: access_control
+      vibegate_severity: critical
+      confidence: high
+      cwe: "CWE-22: Path Traversal / Arbitrary File Manipulation"
+      remediation: "Constrain AI tool file paths to a sandboxed directory with os.path.realpath prefix checks."
+
+  - id: vibegate.ai.system-prompt-user-interpolation
+    patterns:
+      - pattern-either:
+          - pattern: |
+              {"role": "system", "content": f"...{$USER}..."}
+          - pattern: |
+              {"role": "system", "content": $PREFIX + $USER}
+    message: "System Prompt Injection risk: untrusted variable interpolated directly into system prompt."
+    languages: [python]
+    severity: WARNING
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: high
+      confidence: medium
+      cwe: "CWE-77: Improper Neutralization of Special Elements"
+      remediation: "Keep system instructions static; pass untrusted user input only inside a separate 'user' message."
+
+  - id: vibegate.ai.langchain-dangerous-flag
+    patterns:
+      - pattern-either:
+          - pattern: $FUNC(..., allow_dangerous_code=True, ...)
+          - pattern: $FUNC(..., allow_dangerous_deserialization=True, ...)
+    message: "AI Agent / VectorStore configured with allow_dangerous_code=True or allow_dangerous_deserialization=True."
+    languages: [python]
+    severity: ERROR
+    metadata:
+      vibegate_category: injection
+      vibegate_severity: critical
+      confidence: high
+      cwe: "CWE-502 / CWE-94: Arbitrary Code Execution / Unsafe Deserialization"
+      remediation: "Disable allow_dangerous_code / allow_dangerous_deserialization in production or run inside an isolated sandbox."
