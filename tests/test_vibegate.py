@@ -1079,6 +1079,7 @@ def test_web_audit_lists_all_vulnerabilities_without_limit_in_table(monkeypatch)
     assert "Hosted Website Security Threats" in rendered
     assert "How to Access / Example" in rendered
     assert "Confirmed (3)" in rendered
+    assert "1)" in rendered and "2)" in rendered
 
 
 def test_web_audit_inconclusive_checks_and_no_ai_invention(monkeypatch):
@@ -1166,6 +1167,20 @@ def test_ai_key_reliability_auth_no_retry_transient_retry_and_no_leak(tmp_path, 
     res_ok = run_ai_review(target, [], Config(ai_enabled=True, consensus_enabled=False))
     assert calls["n"] == 2
     assert res_ok.status == "ok"
+
+    # 2b. Persistent 503 on default Gemini model falls back to gemini-2.0-flash
+    seen_urls = []
+
+    def fake_503_primary_ok_fallback(url, **_kwargs):
+        seen_urls.append(url)
+        if "gemini-2.5-flash" in url:
+            return _MockHTTPResponse({}, status_code=503)
+        return _MockHTTPResponse(_gemini_payload({"is_vulnerable": False, "findings": [], "reasoning": "Fallback model succeeded."}))
+
+    monkeypatch.setattr("httpx.post", fake_503_primary_ok_fallback)
+    res_fb = run_ai_review(target, [], Config(ai_enabled=True, consensus_enabled=False))
+    assert res_fb.status == "ok"
+    assert any("gemini-2.0-flash" in u for u in seen_urls)
 
     # 3. Malformed JSON response gives clean non-crashing error
     class _BadJsonResp:
@@ -1281,6 +1296,22 @@ def test_web_audit_runs_all_configured_api_keys_simultaneously(monkeypatch):
         body_txt = json.dumps(kwargs.get("json", {}))
         if "generativelanguage.googleapis.com" in url:
             called.add("gemini")
+            if "ROUND 1 REPORTS" in body_txt:
+                return _MockHTTPResponse(
+                    _gemini_payload({
+                        "challenge_question": "Does the target handle sensitive forms?",
+                        "topic_debates": [
+                            {
+                                "topic": "Missing Content-Security-Policy (CSP)",
+                                "question_asked": "Are there inline scripts on the page?",
+                                "reasoning": "CSP absence reduces defense-in-depth even on static pages.",
+                            }
+                        ],
+                        "is_vulnerable": True,
+                        "findings": [],
+                        "reasoning": "Gemini peer review confirms header gaps.",
+                    })
+                )
             return _MockHTTPResponse(_gemini_payload({"is_vulnerable": True, "findings": [], "reasoning": "Gemini report: missing CSP & HSTS."}))
         if "api.groq.com" in url:
             called.add("groq")
@@ -1288,6 +1319,18 @@ def test_web_audit_runs_all_configured_api_keys_simultaneously(monkeypatch):
                 return _MockHTTPResponse(
                     _groq_payload({
                         "challenge_question": "Does the missing CSP actually enable XSS without an observed injection sink?",
+                        "topic_debates": [
+                            {
+                                "topic": "Missing Content-Security-Policy (CSP)",
+                                "question_asked": "Does missing CSP alone prove XSS?",
+                                "reasoning": "No; it is a defense-in-depth configuration gap unless an injection sink exists.",
+                            },
+                            {
+                                "topic": "Missing HSTS",
+                                "question_asked": "Is HTTPS already enforced?",
+                                "reasoning": "Without HSTS, initial HTTP requests remain vulnerable to SSL stripping.",
+                            },
+                        ],
                         "is_vulnerable": True,
                         "findings": [],
                         "reasoning": "Missing CSP is a defense-in-depth gap, not proof of an XSS sink.",
@@ -1309,6 +1352,7 @@ def test_web_audit_runs_all_configured_api_keys_simultaneously(monkeypatch):
     assert "openai" in report.ai_result.reasoning_trace
     assert "quarrel_q" in report.ai_result.reasoning_trace
     assert "quarrel" in report.ai_result.reasoning_trace
+    assert "topic_debates_json" in report.ai_result.reasoning_trace
     assert "refined_answer" in report.ai_result.reasoning_trace
 
     from io import StringIO
@@ -1320,8 +1364,12 @@ def test_web_audit_runs_all_configured_api_keys_simultaneously(monkeypatch):
     rendered = buf.getvalue()
     assert "Key · openai" in rendered
     assert "Quarrel / Debate" in rendered
+    assert "Topic Debates" in rendered
+    assert "Does missing CSP alone prove XSS?" in rendered
     assert "Does the missing CSP actually enable XSS" in rendered
-    assert "Refined Answer" in rendered
+    assert "Conclusion" in rendered
+    debates = json.loads(report.ai_result.reasoning_trace["topic_debates_json"])
+    assert {"gemini", "groq"}.issubset({d["challenger"] for d in debates})
 
 
 def test_web_audit_quarrel_runs_even_when_second_key_returns_401(monkeypatch):
@@ -1377,6 +1425,196 @@ def test_web_audit_quarrel_runs_even_when_second_key_returns_401(monkeypatch):
     assert "authentication failed (HTTP 401" in report.ai_result.reasoning_trace["groq"]
     assert "quarrel_q" in report.ai_result.reasoning_trace
     assert "refined_answer" in report.ai_result.reasoning_trace
+
+
+def test_web_audit_ssrf_dns_rebinding_scope_and_redirect_loop(monkeypatch):
+    import httpx
+    import pytest
+    from vibegate.web_audit import ScopeSafetyError, audit_domain, validate_public_target, verify_report_consistency
+
+    # 1. Block localhost & private/link-local/reserved IPs
+    for bad_url in (
+        "http://localhost/admin",
+        "http://127.0.0.1:8000/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/",
+        "http://[::1]/",
+    ):
+        with pytest.raises(ScopeSafetyError):
+            validate_public_target(bad_url)
+
+    # 2. Block DNS resolution returning private IP (DNS rebinding guard)
+    monkeypatch.setattr("vibegate.web_audit.resolve_host_ips", lambda _h: ["10.20.30.40"])
+    with pytest.raises(ScopeSafetyError):
+        validate_public_target("https://rebind.example.com/")
+
+    # 3. Block cross-domain redirect & redirect loop during audit_domain
+    monkeypatch.setattr("vibegate.web_audit.resolve_host_ips", lambda _h: ["93.184.216.34"])
+
+    class _LoopClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url, **_kwargs):
+            resp = httpx.Response(302, headers={"Location": "https://evil-external.com/steal"}, request=httpx.Request("GET", url))
+            return resp
+
+    monkeypatch.setattr("vibegate.web_audit.httpx.Client", _LoopClient)
+    report = audit_domain("https://app.example.com/", Config(ai_enabled=False))
+    assert report.scanner_results[0].status == "error"
+    assert "Out-of-scope host" in report.scanner_results[0].message
+    assert verify_report_consistency(report) == []
+
+
+def test_web_audit_ai_redacts_cookies_and_verifies_consistency(monkeypatch):
+    import httpx
+    from vibegate.web_audit import audit_domain, verify_report_consistency
+
+    for k in list(os.environ):
+        if "API_KEY" in k or k.startswith("CUSTOM_AI_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+
+    class _FakeResp:
+        def __init__(self, url, status_code=200, headers=None, text="<html>secret_html_body_marker</html>"):
+            self.url = url
+            self.status_code = status_code
+            self.headers = httpx.Headers(headers or [])
+            self.text = text
+            self.request = httpx.Request("GET", url)
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, url, **_kwargs):
+            if url.endswith(("/.env", "/.git/HEAD", "/.DS_Store", "/phpinfo.php", "/openapi.json", "/backup.sql")):
+                return _FakeResp(url, 404, text="Not Found")
+            return _FakeResp(
+                "https://app.example.com/",
+                200,
+                headers=[("Set-Cookie", "sessionid=SUPER_SECRET_COOKIE_VALUE; Path=/")],
+                text="<html><body>secret_html_body_marker</body></html>",
+            )
+
+    sent_prompts = []
+
+    def fake_post(url, **kwargs):
+        sent_prompts.append(json.dumps(kwargs.get("json", {})))
+        return _MockHTTPResponse(_gemini_payload({"is_vulnerable": True, "findings": [], "reasoning": "Explained headers."}))
+
+    monkeypatch.setattr("vibegate.web_audit.httpx.Client", _FakeClient)
+    monkeypatch.setattr("httpx.post", fake_post)
+    report = audit_domain("https://app.example.com/", Config(ai_enabled=True))
+    assert verify_report_consistency(report) == []
+    assert sent_prompts
+    assert "SUPER_SECRET_COOKIE_VALUE" not in sent_prompts[0]
+    assert "secret_html_body_marker" not in sent_prompts[0]
+
+
+def test_load_dotenv_overrides_stale_env_and_handles_export(tmp_path, monkeypatch):
+    from vibegate.config import _load_dotenv
+
+    monkeypatch.setenv("GROQ_API_KEY", "stale-shell-key")
+    env_file = tmp_path / ".env"
+    env_file.write_text('export GROQ_API_KEY="fresh-env-key"\nGEMINI_API_KEY=gem-123 # inline comment\n')
+    _load_dotenv([str(env_file)], override=True)
+    assert os.environ["GROQ_API_KEY"] == "fresh-env-key"
+    assert os.environ["GEMINI_API_KEY"] == "gem-123"
+
+
+def test_ai_rate_limit_cooldown_and_prompt_cache(tmp_path, monkeypatch):
+    from vibegate import ai as ai_mod
+
+    ai_mod._KEY_COOLDOWNS.clear()
+    ai_mod._AI_RESPONSE_CACHE.clear()
+
+
+def test_ai_drops_hallucinated_finding_with_nonexistent_evidence_quote(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    (tmp_path / "app.py").write_text('@app.route("/ok")\ndef ok():\n    return "hello"\n')
+    target = ScanTarget(root=str(tmp_path), files=["app.py"], version="staged")
+
+    fake_finding = {
+        "file": "app.py",
+        "start_line": 2,
+        "end_line": 3,
+        "severity": "high",
+        "confidence": "high",
+        "title": "Hallucinated SQLi",
+        "evidence": "cursor.execute(f'SELECT * FROM secret_table')",
+        "explanation": "Fabricated query.",
+        "remediation": "None",
+    }
+    monkeypatch.setattr(
+        "httpx.post",
+        lambda *_a, **_kw: _MockHTTPResponse(_gemini_payload({"is_vulnerable": True, "findings": [fake_finding], "reasoning": "Checked."})),
+    )
+    res = run_ai_review(target, [], Config(ai_enabled=True))
+    assert res.status == "ok"
+    assert res.findings == []
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-cache-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+    (tmp_path / "app.py").write_text('@app.route("/u")\ndef u(): return "ok"\n')
+    target = ScanTarget(root=str(tmp_path), files=["app.py"], version="staged")
+
+    calls = {"n": 0}
+
+    def fake_post(url, **_kwargs):
+        calls["n"] += 1
+        return _MockHTTPResponse(_gemini_payload({"is_vulnerable": False, "findings": [], "reasoning": "Cached safe."}))
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    r1 = run_ai_review(target, [], Config(ai_enabled=True, consensus_enabled=False))
+    r2 = run_ai_review(target, [], Config(ai_enabled=True, consensus_enabled=False))
+    assert r1.status == "ok" and r2.status == "ok"
+    assert calls["n"] == 1  # 2nd identical scan served from TTL prompt cache
+
+    ai_mod._mark_key_cooldown("gem-cache-key", 60.0)
+    assert ai_mod._is_key_in_cooldown("gem-cache-key") is True
+    ai_mod._KEY_COOLDOWNS.clear()
+    ai_mod._AI_RESPONSE_CACHE.clear()
+
+
+def test_ai_drops_hallucinated_finding_with_nonexistent_evidence_quote(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    (tmp_path / "app.py").write_text('@app.route("/ok")\ndef ok():\n    return "hello"\n')
+    target = ScanTarget(root=str(tmp_path), files=["app.py"], version="staged")
+
+    fake_finding = {
+        "file": "app.py",
+        "start_line": 2,
+        "end_line": 3,
+        "severity": "high",
+        "confidence": "high",
+        "title": "Hallucinated SQLi",
+        "evidence": "cursor.execute(f'SELECT * FROM secret_table')",
+        "explanation": "Fabricated query.",
+        "remediation": "None",
+    }
+    monkeypatch.setattr(
+        "httpx.post",
+        lambda *_a, **_kw: _MockHTTPResponse(_gemini_payload({"is_vulnerable": True, "findings": [fake_finding], "reasoning": "Checked."})),
+    )
+    res = run_ai_review(target, [], Config(ai_enabled=True))
+    assert res.status == "ok"
+    assert res.findings == []
 
 
 def test_cli_audit_never_calls_git_clone(monkeypatch):
@@ -1440,3 +1678,91 @@ def test_several_keys_work_together_across_batches(tmp_path, monkeypatch):
     res = run_ai_review(target, [], Config(ai_enabled=True, ai_max_files=1))
     assert res.status == "ok"
     assert used_keys == {"groq-key-1", "groq-key-2", "groq-key-3", "groq-key-4"}
+
+
+def test_openai_transient_429_falls_back_to_alternate_model_and_participates_in_debates(tmp_path, monkeypatch):
+    import httpx
+
+    for k in list(os.environ):
+        if "API_KEY" in k or k.startswith("CUSTOM_AI_"):
+            monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-1")
+    monkeypatch.setenv("GROQ_API_KEY", "groq-1")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-1")
+
+    (tmp_path / "app.py").write_text('@app.route("/api/user/<int:user_id>")\ndef u(user_id): pass\n')
+    target = ScanTarget(root=str(tmp_path), files=["app.py"], version="staged")
+    f_idor = {"file": "app.py", "start_line": 2, "end_line": 2, "severity": "high", "confidence": "high", "title": "IDOR", "evidence": "def u", "explanation": "Missing check", "remediation": "Verify owner"}
+
+    def fake_post(url, **kwargs):
+        payload = kwargs.get("json", {})
+        if "api.openai.com" in url:
+            if payload.get("model") == "gpt-4o-mini":
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(429, json={"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached"}}, request=req)
+                raise httpx.HTTPStatusError("429", request=req, response=resp)
+            if "topic_debates" in json.dumps(payload):
+                return _MockHTTPResponse(_groq_payload({
+                    "challenge_question": "Is auth enforced upstream?",
+                    "reasoning": "OpenAI verified missing auth decorator.",
+                    "topic_debates": [{"topic": "IDOR", "question_asked": "Is auth enforced?", "reasoning": "OpenAI confirmed no auth check."}],
+                }))
+            return _MockHTTPResponse(_groq_payload({"is_vulnerable": True, "findings": [f_idor], "reasoning": "OpenAI found IDOR."}))
+        if "generativelanguage.googleapis.com" in url:
+            if "topic_debates" in json.dumps(payload):
+                return _MockHTTPResponse(_gemini_payload({
+                    "challenge_question": "Is route public?",
+                    "reasoning": "Gemini checked route.",
+                    "topic_debates": [{"topic": "IDOR", "question_asked": "Is route public?", "reasoning": "Gemini confirmed missing auth."}],
+                }))
+            return _MockHTTPResponse(_gemini_payload({"is_vulnerable": True, "findings": [f_idor], "reasoning": "Gemini found IDOR."}))
+        if "topic_debates" in json.dumps(payload):
+            return _MockHTTPResponse(_groq_payload({
+                "challenge_question": "Any middleware?",
+                "reasoning": "Groq checked middleware.",
+                "topic_debates": [{"topic": "IDOR", "question_asked": "Any middleware?", "reasoning": "Groq found none."}],
+            }))
+        return _MockHTTPResponse(_groq_payload({"is_vulnerable": True, "findings": [f_idor], "reasoning": "Groq found IDOR."}))
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    res = run_ai_review(target, [], Config(ai_enabled=True), parallel_all=True)
+    assert res.status == "ok"
+    assert "openai" in res.reasoning_trace
+    assert not res.reasoning_trace["openai"].startswith("fallback (")
+    debates = json.loads(res.reasoning_trace["topic_debates_json"])
+    assert any(d["challenger"] == "openai" for d in debates)
+
+
+def test_openai_insufficient_quota_reports_clear_billing_message(tmp_path, monkeypatch):
+    import httpx
+
+    for k in list(os.environ):
+        if "API_KEY" in k or k.startswith("CUSTOM_AI_"):
+            monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-1")
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-quota-0")
+
+    (tmp_path / "app.py").write_text('@app.route("/api/user/<int:user_id>")\ndef u(user_id): pass\n')
+    target = ScanTarget(root=str(tmp_path), files=["app.py"], version="staged")
+    oa_calls = {"n": 0}
+
+    def fake_post(url, **_kwargs):
+        if "api.openai.com" in url:
+            oa_calls["n"] += 1
+            req = httpx.Request("POST", url)
+            resp = httpx.Response(
+                429,
+                json={"error": {"code": "insufficient_quota", "message": "You exceeded your current quota, please check your plan and billing details."}},
+                request=req,
+            )
+            raise httpx.HTTPStatusError("429", request=req, response=resp)
+        return _MockHTTPResponse(_gemini_payload({"is_vulnerable": False, "findings": [], "reasoning": "Gemini checked."}))
+
+    monkeypatch.setattr("httpx.post", fake_post)
+    res = run_ai_review(target, [], Config(ai_enabled=True), parallel_all=True)
+    assert res.status == "ok"
+    assert oa_calls["n"] == 1
+    assert "quota exceeded" in res.reasoning_trace["openai"]
+    assert "check billing" in res.reasoning_trace["openai"]
