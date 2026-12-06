@@ -1,0 +1,538 @@
+rules:
+  # =========================================================================
+  # 1. SSRF to Cloud Metadata / IMDS (Taint Analysis + Direct IMDS Pattern)
+  # =========================================================================
+  - id: python-ssrf-taint
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: >
+      Potential SSRF (Server-Side Request Forgery): untrusted request input flows into an outbound HTTP client without allowlist or private-IP validation.
+    metadata:
+      cwe: "CWE-918"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "HIGH"
+      vibegate_category: "injection"
+      vibegate_severity: "high"
+      title: "SSRF via untrusted URL in Python HTTP client"
+      tags: ["ssrf_imds"]
+      remediation: "Validate outbound URLs against an explicit domain allowlist and block private/link-local IP ranges (including 169.254.169.254)."
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+      - pattern: request.json.get(...)
+      - pattern: request.json[...]
+      - pattern: request.get_json(...)
+      - pattern: request.GET.get(...)
+      - pattern: request.POST.get(...)
+      - pattern: request.query_params.get(...)
+      - pattern: request.headers.get(...)
+    pattern-sanitizers:
+      - pattern: validate_public_target(...)
+      - pattern: is_safe_url(...)
+      - pattern: validate_url(...)
+      - pattern: allowlist_url(...)
+    pattern-sinks:
+      - pattern: requests.get($URL, ...)
+      - pattern: requests.post($URL, ...)
+      - pattern: requests.request($METHOD, $URL, ...)
+      - pattern: httpx.get($URL, ...)
+      - pattern: httpx.post($URL, ...)
+      - pattern: httpx.request($METHOD, $URL, ...)
+      - pattern: urllib.request.urlopen($URL, ...)
+      - pattern: $SESSION.get($URL, ...)
+
+  - id: js-ssrf-taint
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >
+      Potential SSRF (Server-Side Request Forgery): untrusted request input flows into an outbound HTTP request without allowlist validation.
+    metadata:
+      cwe: "CWE-918"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "HIGH"
+      vibegate_category: "injection"
+      vibegate_severity: "high"
+      title: "SSRF via untrusted URL in JS/TS HTTP client"
+      tags: ["ssrf_imds"]
+      remediation: "Validate target hostnames against an explicit allowlist and block private/IMDS IP ranges before calling fetch/axios."
+    pattern-sources:
+      - pattern: req.query.$PARAM
+      - pattern: req.body.$PARAM
+      - pattern: req.params.$PARAM
+      - pattern: req.headers[$HDR]
+    pattern-sanitizers:
+      - pattern: validateUrl(...)
+      - pattern: isAllowedUrl(...)
+      - pattern: sanitizeUrl(...)
+    pattern-sinks:
+      - pattern: fetch($URL, ...)
+      - pattern: axios.get($URL, ...)
+      - pattern: axios.post($URL, ...)
+      - pattern: axios($URL, ...)
+      - pattern: got($URL, ...)
+      - pattern: http.get($URL, ...)
+
+  - id: cloud-imds-metadata-reference
+    languages: [python, javascript, typescript]
+    severity: ERROR
+    message: >
+      Direct reference to Cloud Instance Metadata Service (IMDS) endpoint (169.254.169.254 or metadata.google.internal) in application code.
+    metadata:
+      cwe: "CWE-918"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Cloud IMDS metadata endpoint reference"
+      tags: ["ssrf_imds"]
+      remediation: "Ensure application code never exposes or proxies IMDS endpoints and enforce IMDSv2 / metadata concealment."
+    pattern-regex: "(?:169\\.254\\.169\\.254|metadata\\.google\\.internal)"
+
+  # =========================================================================
+  # 2. CI/CD & Supply-Chain Poisoning (.github/workflows/*.yml)
+  # =========================================================================
+  - id: github-actions-pwn-request
+    languages: [yaml]
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+    severity: ERROR
+    message: >
+      CI/CD Supply-Chain Poisoning (pwn request): workflow triggers on pull_request_target and checks out untrusted PR head code with write/secret privileges.
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "GitHub Actions pull_request_target checkout of untrusted PR head"
+      tags: ["cicd_pwn_request"]
+      remediation: "Use pull_request instead of pull_request_target, or avoid checking out github.event.pull_request.head in privileged workflows."
+    pattern-regex: "(?s)pull_request_target\\s*:.*?uses:\\s*actions/checkout[^\\n]*\\n\\s*with:[^\\n]*\\n\\s*ref:\\s*\\$\\{\\{\\s*github\\.event\\.pull_request\\.head\\.(?:sha|ref)\\s*\\}\\}"
+
+  - id: github-actions-expression-injection
+    languages: [yaml]
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+    severity: ERROR
+    message: >
+      CI/CD Supply-Chain Poisoning: untrusted GitHub event expression interpolated directly inside a shell run: block.
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "GitHub Actions script injection via untrusted event expression"
+      tags: ["cicd_pwn_request"]
+      remediation: "Pass untrusted GitHub context values via an intermediate env: variable and quote \"$VAR\" in the shell script."
+    pattern-regex: "(?m)^\\s*(?:-\\s*)?run\\s*:.*\\$\\{\\{\\s*github\\.(?:event\\.(?:issue\\.(?:title|body)|pull_request\\.(?:title|body)|comment\\.body)|head_ref)\\s*\\}\\}"
+
+  # =========================================================================
+  # 3. RCE, SSTI & Unsafe Deserialization
+  # =========================================================================
+  - id: python-unsafe-pickle
+    languages: [python]
+    severity: ERROR
+    message: >
+      Unsafe deserialization via pickle: deserializing untrusted data with pickle allows arbitrary Remote Code Execution (RCE).
+    metadata:
+      cwe: "CWE-502"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Unsafe pickle deserialization (RCE risk)"
+      tags: ["unsafe_deserialization"]
+      remediation: "Replace pickle with a safe serialization format such as JSON."
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+
+  - id: python-unsafe-yaml-load
+    languages: [python]
+    severity: ERROR
+    message: >
+      Unsafe YAML deserialization: yaml.load() without SafeLoader/CSafeLoader can execute arbitrary Python objects.
+    metadata:
+      cwe: "CWE-502"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Unsafe yaml.load() without SafeLoader"
+      tags: ["unsafe_deserialization"]
+      remediation: "Use yaml.safe_load(...) or pass Loader=yaml.SafeLoader."
+    patterns:
+      - pattern: yaml.load($DATA, ...)
+      - pattern-not: yaml.load($DATA, Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load($DATA, Loader=yaml.CSafeLoader, ...)
+
+  - id: python-dynamic-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: >
+      Dynamic eval()/exec() call: executing non-literal strings risks Remote Code Execution.
+    metadata:
+      cwe: "CWE-95"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "high"
+      title: "Dynamic eval/exec code execution"
+      tags: ["rce"]
+      remediation: "Avoid eval()/exec(); use ast.literal_eval() for data literals or explicit dispatch tables."
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: exec($X)
+      - pattern-not: eval("...")
+      - pattern-not: exec("...")
+
+  - id: python-subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: >
+      OS Command Injection risk: subprocess called with shell=True and dynamic command input.
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Subprocess execution with shell=True"
+      tags: ["rce"]
+      remediation: "Pass an argument list with shell=False (default) instead of shell=True."
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run($CMD, ..., shell=True, ...)
+          - pattern: subprocess.Popen($CMD, ..., shell=True, ...)
+          - pattern: subprocess.call($CMD, ..., shell=True, ...)
+          - pattern: subprocess.check_output($CMD, ..., shell=True, ...)
+      - pattern-not: subprocess.run("...", ..., shell=True, ...)
+      - pattern-not: subprocess.Popen("...", ..., shell=True, ...)
+
+  - id: python-jinja2-ssti
+    languages: [python]
+    severity: ERROR
+    message: >
+      SSTI (Server-Side Template Injection): dynamic input passed directly to Jinja2 Template() or render_template_string().
+    metadata:
+      cwe: "CWE-1336"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Potential SSTI in Jinja2 template rendering"
+      tags: ["ssti"]
+      remediation: "Use static template files with render_template() and pass untrusted data as template context variables."
+    patterns:
+      - pattern-either:
+          - pattern: jinja2.Template($SRC, ...)
+          - pattern: Template($SRC, ...)
+          - pattern: render_template_string($SRC, ...)
+      - pattern-not: jinja2.Template("...", ...)
+      - pattern-not: Template("...", ...)
+      - pattern-not: render_template_string("...", ...)
+
+  - id: js-child-process-exec-dynamic
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >
+      OS Command Injection risk: child_process.exec/execSync invoked with dynamic input.
+    metadata:
+      cwe: "CWE-78"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "Dynamic child_process.exec command execution"
+      tags: ["rce"]
+      remediation: "Use execFile/spawn with an explicit argument array and avoid shell interpolation."
+    patterns:
+      - pattern-either:
+          - pattern: exec($CMD, ...)
+          - pattern: execSync($CMD, ...)
+          - pattern: child_process.exec($CMD, ...)
+          - pattern: child_process.execSync($CMD, ...)
+      - pattern-not: exec("...", ...)
+      - pattern-not: execSync("...", ...)
+      - pattern-not: child_process.exec("...", ...)
+      - pattern-not: child_process.execSync("...", ...)
+
+  - id: js-dynamic-eval-function
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >
+      Dynamic eval() or new Function() execution risks arbitrary code injection.
+    metadata:
+      cwe: "CWE-95"
+      owasp: "A03:2021 - Injection"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "HIGH"
+      vibegate_category: "injection"
+      vibegate_severity: "high"
+      title: "Dynamic eval or new Function in JS/TS"
+      tags: ["rce"]
+      remediation: "Replace eval()/new Function() with JSON.parse() or safe static logic."
+    patterns:
+      - pattern-either:
+          - pattern: eval($X)
+          - pattern: new Function($X)
+      - pattern-not: eval("...")
+      - pattern-not: new Function("...")
+
+  # =========================================================================
+  # 4. Dangerous Credentialed CORS Configuration
+  # =========================================================================
+  - id: python-fastapi-credentialed-wildcard-cors
+    languages: [python]
+    severity: ERROR
+    message: >
+      Dangerous Credentialed CORS: CORSMiddleware enables allow_credentials=True with wildcard or regex match-all origins.
+    metadata:
+      cwe: "CWE-942"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "HIGH"
+      vibegate_category: "access_control"
+      vibegate_severity: "high"
+      title: "Credentialed CORS with wildcard/regex origin in FastAPI"
+      tags: ["cors_credentialed_reflection"]
+      remediation: "Restrict allow_origins to explicit trusted domains when allow_credentials=True."
+    pattern-either:
+      - pattern: |
+          $APP.add_middleware(
+              CORSMiddleware,
+              ...,
+              allow_origins=["*"],
+              ...,
+              allow_credentials=True,
+              ...
+          )
+      - pattern: |
+          $APP.add_middleware(
+              CORSMiddleware,
+              ...,
+              allow_credentials=True,
+              ...,
+              allow_origins=["*"],
+              ...
+          )
+      - pattern: |
+          $APP.add_middleware(
+              CORSMiddleware,
+              ...,
+              allow_origin_regex=".*",
+              ...,
+              allow_credentials=True,
+              ...
+          )
+
+  - id: js-express-credentialed-wildcard-cors
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >
+      Dangerous Credentialed CORS: Express cors() enables credentials: true with wildcard or reflected origin: true.
+    metadata:
+      cwe: "CWE-942"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "Credentialed CORS with wildcard or reflected origin in Express"
+      tags: ["cors_credentialed_reflection"]
+      remediation: "Specify an explicit origin allowlist array instead of origin: true or '*' when credentials: true is set."
+    pattern-either:
+      - pattern: |
+          cors({ ..., origin: true, ..., credentials: true, ... })
+      - pattern: |
+          cors({ ..., credentials: true, ..., origin: true, ... })
+      - pattern: |
+          cors({ ..., origin: "*", ..., credentials: true, ... })
+      - pattern: |
+          cors({ ..., credentials: true, ..., origin: "*", ... })
+
+  # =========================================================================
+  # 5. Auth / JWT Signature Bypass & Disabled TLS Verification
+  # =========================================================================
+  - id: python-jwt-verify-false
+    languages: [python]
+    severity: ERROR
+    message: >
+      JWT Signature Verification Disabled: jwt.decode() skips signature verification, allowing attackers to forge arbitrary user/admin tokens.
+    metadata:
+      cwe: "CWE-347"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "JWT signature verification disabled in Python"
+      tags: ["auth_webhook_bypass"]
+      remediation: "Always verify JWT signatures using a trusted key and explicit algorithms=['RS256'] or ['HS256']."
+    pattern-either:
+      - pattern: 'jwt.decode($TOK, ..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: 'jwt.decode($TOK, ..., verify=False, ...)'
+
+  - id: js-jwt-decode-unverified
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >
+      Unverified JWT Decode: jsonwebtoken jwt.decode() parses payload without verifying the cryptographic signature.
+    metadata:
+      cwe: "CWE-347"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "high"
+      title: "Unverified jwt.decode() in JS/TS (use jwt.verify)"
+      tags: ["auth_webhook_bypass"]
+      remediation: "Replace jwt.decode() with jwt.verify(token, secretOrPublicKey, { algorithms: [...] })."
+    pattern-either:
+      - pattern: |
+          import $JWT from "jsonwebtoken"
+          ...
+          $JWT.decode($TOK, ...)
+      - pattern: |
+          const $JWT = require("jsonwebtoken")
+          ...
+          $JWT.decode($TOK, ...)
+
+  - id: python-requests-verify-false
+    languages: [python]
+    severity: ERROR
+    message: >
+      TLS Certificate Verification Disabled (verify=False): exposes outbound HTTP connections to Man-in-the-Middle (MitM) interception.
+    metadata:
+      cwe: "CWE-295"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+      category: "security"
+      confidence: "HIGH"
+      impact: "HIGH"
+      vibegate_category: "access_control"
+      vibegate_severity: "high"
+      title: "TLS certificate validation disabled (verify=False)"
+      tags: ["tls_bypass"]
+      remediation: "Remove verify=False or pass a valid CA bundle path to verify=."
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+
+  # =========================================================================
+  # 6. Path Traversal Taint, XXE & Predictable Token/OTP Generation
+  # =========================================================================
+  - id: python-path-traversal-taint
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: >
+      Path Traversal / Arbitrary File Access: untrusted request input flows into file open/send_file without path canonicalization.
+    metadata:
+      cwe: "CWE-22"
+      owasp: "A01:2021 - Broken Access Control"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "high"
+      title: "Path traversal via untrusted file path"
+      tags: ["path_traversal"]
+      remediation: "Resolve paths with os.path.realpath() / Path.resolve() and verify the target stays inside a fixed base directory."
+    pattern-sources:
+      - pattern: request.args.get(...)
+      - pattern: request.args[...]
+      - pattern: request.form.get(...)
+      - pattern: request.json.get(...)
+      - pattern: request.GET.get(...)
+      - pattern: request.query_params.get(...)
+    pattern-sanitizers:
+      - pattern: os.path.basename(...)
+      - pattern: secure_filename(...)
+      - pattern: safe_join(...)
+    pattern-sinks:
+      - pattern: open($PATH, ...)
+      - pattern: send_file($PATH, ...)
+      - pattern: send_from_directory($DIR, $PATH, ...)
+
+  - id: python-xxe-lxml-resolve-entities
+    languages: [python]
+    severity: ERROR
+    message: >
+      XML External Entity (XXE) Risk: lxml.etree.XMLParser enables resolve_entities=True, allowing local file disclosure or SSRF.
+    metadata:
+      cwe: "CWE-611"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "injection"
+      vibegate_severity: "critical"
+      title: "XXE enabled via lxml XMLParser(resolve_entities=True)"
+      tags: ["xxe"]
+      remediation: "Set resolve_entities=False, no_network=True, or use defusedxml."
+    pattern: lxml.etree.XMLParser(..., resolve_entities=True, ...)
+
+  - id: python-insecure-random-security-token
+    languages: [python]
+    severity: WARNING
+    message: >
+      Predictable Randomness: Python's standard random module is not cryptographically secure for tokens, OTPs, or reset codes.
+    metadata:
+      cwe: "CWE-338"
+      owasp: "A02:2021 - Cryptographic Failures"
+      category: "security"
+      confidence: "MEDIUM"
+      impact: "HIGH"
+      vibegate_category: "access_control"
+      vibegate_severity: "high"
+      title: "Insecure random module used for security token/OTP"
+      tags: ["auth_webhook_bypass"]
+      remediation: "Use the standard library secrets module (secrets.token_urlsafe / secrets.randbelow) instead of random."
+    patterns:
+      - pattern-either:
+          - pattern: $TOK = random.randint(...)
+          - pattern: $TOK = random.choice(...)
+          - pattern: $TOK = "".join(random.choices(...))
+      - metavariable-regex:
+          metavariable: $TOK
+          regex: "(?i).*(?:token|otp|secret|reset|pin|auth|code|key).*"

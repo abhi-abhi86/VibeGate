@@ -137,8 +137,12 @@ def detect_stacks(target: ScanTarget) -> list[str]:
 
 
 def stack_rule_paths(stacks: list[str]) -> list[str]:
-    """Return Semgrep rule config paths: base rules plus any matching stack rule packs."""
+    """Return Semgrep rule config paths: base rules, enterprise/IaC rules, plus any matching stack rule packs."""
     configs = [BASE_SEMGREP_RULES]
+    for extra_name in ("enterprise.yml", "iac.yml", "ai_llm.yml"):
+        extra_path = os.path.join(RULES_DIR, extra_name)
+        if os.path.isfile(extra_path) and extra_path not in configs:
+            configs.append(extra_path)
     for stack in stacks:
         candidate = os.path.join(RULES_DIR, f"{stack}.yml")
         if os.path.isfile(candidate) and candidate not in configs:

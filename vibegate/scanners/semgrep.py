@@ -79,6 +79,8 @@ class SemgrepScanner(Scanner):
             sev = meta.get("vibegate_severity") or SEV_MAP.get(extra.get("severity", ""), "medium")
             conf = str(meta.get("confidence", "medium")).lower()
             snippet = "\n".join(target.read(rel).splitlines()[start - 1 : min(end, start + 4)]).strip()
+            raw_tags = meta.get("tags") or []
+            tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
             findings.append(
                 Finding(
                     source=self.name,
@@ -94,6 +96,7 @@ class SemgrepScanner(Scanner):
                     explanation=extra.get("message", "").strip(),
                     remediation=meta.get("remediation", "Review the flagged code."),
                     extra={"cwe": meta.get("cwe"), "full_rule_id": rule},
+                    artifacts={"files": [rel], "tags": tags} if tags else {"files": [rel]},
                 )
             )
         return findings

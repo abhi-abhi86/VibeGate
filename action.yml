@@ -1,0 +1,45 @@
+name: "VibeGate Security & Purple-Team Gate"
+description: "Scan code, dependencies, and live web apps for secrets, vulnerabilities, attack chains, and export SARIF + CycloneDX SBOM."
+inputs:
+  target:
+    description: "Path or URL to scan/audit"
+    required: false
+    default: "."
+  mode:
+    description: "scan or audit"
+    required: false
+    default: "scan"
+  fail-on:
+    description: "Severity threshold to block (critical, high, medium, low, info)"
+    required: false
+    default: "high"
+  sarif-file:
+    description: "Output SARIF 2.1.0 file path"
+    required: false
+    default: "vibegate.sarif"
+  sbom-file:
+    description: "Output CycloneDX 1.5 SBOM file path"
+    required: false
+    default: "sbom.json"
+  extra-args:
+    description: "Additional CLI arguments"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install VibeGate & scanners
+      shell: bash
+      run: |
+        pip install -e "${{ github.action_path }}" semgrep
+        curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+        curl -sSfL https://github.com/google/osv-scanner/releases/download/v1.9.2/osv-scanner_linux_amd64 -o /usr/local/bin/osv-scanner
+        chmod +x /usr/local/bin/osv-scanner
+    - name: Run VibeGate
+      shell: bash
+      run: |
+        vibegate "${{ inputs.mode }}" "${{ inputs.target }}" --ci --fail-on "${{ inputs.fail-on }}" --sarif "${{ inputs.sarif-file }}" --sbom "${{ inputs.sbom-file }}" ${{ inputs.extra-args }}
+

@@ -12,6 +12,7 @@ from typing import Callable
 from vibegate import git
 from vibegate.ai import AIReviewResult, run_ai_review
 from vibegate.config import Config
+from vibegate.correlator import correlate_attack_chains
 from vibegate.detect import detect_stacks, stack_ai_guidance, stack_rule_paths
 from vibegate.models import Finding, sev_rank
 from vibegate.scanners import ScannerResult, ScanTarget, build_scanners
@@ -35,6 +36,8 @@ class ScanReport:
     policy_fail_on: str = "high"
     policy_blocked: bool = False
     block_reasons: list[str] = field(default_factory=list)
+    attack_chains: list[dict] = field(default_factory=list)
+    baseline_diff: dict | None = None
 
     @property
     def active_findings(self) -> list[Finding]:
@@ -65,8 +68,41 @@ class ScanReport:
                 "suppressed_or_dismissed": len(self.suppressed_findings),
             },
             "ref_summaries": self.ref_summaries,
+            "attack_chains": self.attack_chains,
+            "baseline_diff": self.baseline_diff,
             "findings": [f.to_dict() for f in self.findings],
         }
+
+
+def apply_baseline_diff(report: ScanReport, baseline_path: str) -> dict:
+    """Compare current ScanReport against a baseline JSON file and record new vs. fixed vs. pre-existing findings."""
+    import json as _json
+
+    with open(baseline_path, encoding="utf-8") as fh:
+        prev = _json.load(fh)
+    prev_keys = {
+        (str(it.get("rule_id", "")), str(it.get("file", "")), str(it.get("title", "")))
+        for it in (prev.get("findings") or [])
+        if isinstance(it, dict) and not it.get("suppressed") and not it.get("dismissed")
+    }
+    curr_map = {
+        (f.rule_id, f.file, f.title): f
+        for f in report.active_findings
+    }
+    curr_keys = set(curr_map.keys())
+    new_keys = sorted(curr_keys - prev_keys)
+    fixed_keys = sorted(prev_keys - curr_keys)
+    existing_keys = sorted(curr_keys & prev_keys)
+    diff = {
+        "baseline_file": baseline_path,
+        "new_count": len(new_keys),
+        "fixed_count": len(fixed_keys),
+        "pre_existing_count": len(existing_keys),
+        "new_findings": [f"{k[0]} @ {k[1]} ({k[2]})" for k in new_keys],
+        "fixed_findings": [f"{k[0]} @ {k[1]} ({k[2]})" for k in fixed_keys],
+    }
+    report.baseline_diff = diff
+    return diff
 
 
 def evaluate_policy(
@@ -166,6 +202,7 @@ def _run_on_target(
     apply_suppressions(findings, suppressions)
 
     findings.sort(key=lambda f: (1 if f.category == "dependency" else 0, -sev_rank(f.severity), f.file, f.start_line))
+    chains = [c.to_dict() for c in correlate_attack_chains(findings)]
     blocked, reasons = evaluate_policy(findings, scanner_results, cfg)
 
     return ScanReport(
@@ -182,6 +219,7 @@ def _run_on_target(
         policy_fail_on=cfg.fail_on,
         policy_blocked=blocked,
         block_reasons=reasons,
+        attack_chains=chains,
     )
 
 
@@ -411,5 +449,98 @@ def report_to_sarif(report: ScanReport) -> dict:
                 "results": results,
             }
         ],
+    }
+
+
+def report_to_cyclonedx_sbom(report: ScanReport) -> dict:
+    """Generate a CycloneDX 1.5 JSON Software Bill of Materials (SBOM) from manifests and OSV findings."""
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+    from datetime import datetime, timezone
+
+    components_map: dict[tuple[str, str], dict] = {}
+    vulns: list[dict] = []
+    seen_vulns: set[str] = set()
+
+    def _add_comp(eco: str, name: str, version: str) -> str:
+        clean_name = name.strip()
+        clean_ver = (version or "unknown").strip()
+        key = (clean_name.lower(), clean_ver)
+        purl = f"pkg:{eco}/{clean_name}@{clean_ver}" if clean_ver != "unknown" else f"pkg:{eco}/{clean_name}"
+        if key not in components_map:
+            components_map[key] = {
+                "type": "library",
+                "bom-ref": purl,
+                "name": clean_name,
+                "version": clean_ver,
+                "purl": purl,
+            }
+        return components_map[key]["bom-ref"]
+
+    # 1. Parse local manifests (requirements.txt, package.json) if readable
+    root = report.target_root if os.path.isdir(report.target_root) else ""
+    if root:
+        req_path = os.path.join(root, "requirements.txt")
+        if os.path.isfile(req_path):
+            try:
+                with open(req_path, encoding="utf-8", errors="replace") as fh:
+                    for raw_ln in fh:
+                        ln = raw_ln.split("#", 1)[0].strip()
+                        if not ln or ln.startswith("-"):
+                            continue
+                        m = _re.match(r"^([A-Za-z0-9._\-]+)\s*(?:==|>=|<=|~=|!=)\s*([^\s,;]+)", ln)
+                        if m:
+                            _add_comp("pypi", m.group(1), m.group(2))
+                        elif _re.match(r"^[A-Za-z0-9._\-]+$", ln):
+                            _add_comp("pypi", ln, "unknown")
+            except OSError:
+                pass
+
+        pkg_path = os.path.join(root, "package.json")
+        if os.path.isfile(pkg_path):
+            try:
+                with open(pkg_path, encoding="utf-8", errors="replace") as fh:
+                    pdata = _json.load(fh)
+                if isinstance(pdata, dict):
+                    for sec in ("dependencies", "devDependencies"):
+                        deps = pdata.get(sec)
+                        if isinstance(deps, dict):
+                            for d_name, d_ver in deps.items():
+                                _add_comp("npm", str(d_name), str(d_ver).lstrip("^~>=< "))
+            except (OSError, ValueError):
+                pass
+
+    # 2. Include all dependency CVE findings from OSV
+    for f in report.findings:
+        if f.category != "dependency":
+            continue
+        pkg = str(f.extra.get("package") or f.title.split(":")[0]).strip()
+        ver = str(f.extra.get("version") or "unknown").strip()
+        eco = "npm" if f.file.endswith("package.json") or f.file.endswith("package-lock.json") else "pypi"
+        ref = _add_comp(eco, pkg, ver)
+        vid = f.rule_id
+        if vid not in seen_vulns:
+            seen_vulns.add(vid)
+            vulns.append({
+                "id": vid,
+                "source": {"name": "OSV", "url": "https://osv.dev"},
+                "ratings": [{"severity": f.severity}],
+                "description": f.explanation,
+                "affects": [{"ref": ref}],
+            })
+
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{_uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tools": [{"vendor": "VibeGate", "name": "vibegate", "version": "0.1.0"}],
+            "component": {"type": "application", "name": os.path.basename(os.path.abspath(report.target_root)) or report.target_root},
+        },
+        "components": list(components_map.values()),
+        "vulnerabilities": vulns,
     }
 

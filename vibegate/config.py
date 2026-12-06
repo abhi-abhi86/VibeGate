@@ -27,7 +27,7 @@ timeout_seconds = 90
 [ai]
 # Optional AI security & bug review. Needs GEMINI_API_KEY; disable with --no-ai or VIBEGATE_NO_AI=1.
 enabled = true
-model = "gemini-flash-lite-latest"
+model = "gemini-2.5-flash"
 timeout_seconds = 20
 max_files = 8
 max_chars = 24000
@@ -46,7 +46,7 @@ class Config:
     scanners: list[str] = field(default_factory=lambda: ["gitleaks", "semgrep", "osv-scanner"])
     scanner_timeout: int = 90
     ai_enabled: bool = True
-    ai_model: str = "gemini-flash-lite-latest"
+    ai_model: str = "gemini-2.5-flash"
     groq_model: str = "openai/gpt-oss-120b"
     consensus_enabled: bool = False
     ai_timeout: int = 20
@@ -56,8 +56,8 @@ class Config:
     source_file: str | None = None
 
 
-def _load_dotenv(paths: list[str]) -> None:
-    """Load simple KEY=VALUE pairs from .env files without overwriting existing env vars."""
+def _load_dotenv(paths: list[str], override: bool = False) -> None:
+    """Load KEY=VALUE pairs from .env files (handles optional `export ` and inline comments)."""
     for env_path in paths:
         if not os.path.isfile(env_path):
             continue
@@ -66,10 +66,16 @@ def _load_dotenv(paths: list[str]) -> None:
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
                 key, val = line.split("=", 1)
                 key = key.strip()
-                val = val.strip().strip('"').strip("'")
-                if key and val and key not in os.environ:
+                val = val.strip()
+                if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                    val = val[1:-1]
+                elif " #" in val:
+                    val = val.split(" #", 1)[0].strip()
+                if key and val and (override or key not in os.environ):
                     os.environ[key] = val
 
 
@@ -78,7 +84,8 @@ def load_config(root: str | None) -> Config:
     candidates = [os.path.join(pkg_root, ".env"), os.path.join(os.getcwd(), ".env")]
     if root:
         candidates.append(os.path.join(root, ".env"))
-    _load_dotenv(candidates)
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        _load_dotenv(candidates, override=True)
 
     cfg = Config()
     if root:

@@ -13,13 +13,37 @@ from rich.console import Console
 
 from vibegate import __version__, git
 from vibegate.config import CONFIG_FILE, DEFAULT_TOML, load_config
-from vibegate.engine import report_to_sarif, scan_push, scan_remote_repo, scan_staged, scan_working_tree
+from vibegate.correlator import correlate_attack_chains
+from vibegate.engine import (
+    apply_baseline_diff,
+    evaluate_policy,
+    report_to_cyclonedx_sbom,
+    report_to_sarif,
+    scan_push,
+    scan_remote_repo,
+    scan_staged,
+    scan_working_tree,
+)
 from vibegate.models import SEVERITIES
 from vibegate.scanners import ALL_SCANNERS
 from vibegate.scanners.semgrep import RULES_PATH
 from vibegate.patcher import apply_all_safe_fixes
 from vibegate.suppress import SUPPRESS_FILE, load_suppressions
-from vibegate.ui import LiveScanDisplay, print_banner, render_markdown_report, render_summary, run_interactive
+from vibegate.ui import (
+    LiveScanDisplay,
+    print_banner,
+    redact_personal_data,
+    render_csv_report,
+    render_html_report,
+    render_markdown_report,
+    render_pr_comment,
+    render_summary,
+    render_triage_report,
+    run_interactive,
+    send_webhook_notification,
+    write_pdf_report,
+    write_triage_report,
+)
 from vibegate.web_audit import audit_domain, is_web_target
 
 HOOK_MARKER = "# vibegate-managed-hook"
@@ -39,7 +63,55 @@ def _run_scan(args: argparse.Namespace, progress_cb) -> "ScanReport | int":
         cfg = load_config(None)
         if args.fail_on:
             cfg.fail_on = args.fail_on
-        return audit_domain(target, cfg, progress_cb=progress_cb, recheck_from=getattr(args, "recheck", None)), cfg
+        auth_headers: dict[str, str] = {}
+        for raw_h in getattr(args, "headers", None) or []:
+            if ":" in raw_h:
+                k, v = raw_h.split(":", 1)
+                if k.strip():
+                    auth_headers[k.strip()] = v.strip()
+        if getattr(args, "cookie", None):
+            auth_headers["Cookie"] = args.cookie.strip()
+        auth_headers_b: dict[str, str] = {}
+        for raw_h in getattr(args, "headers_b", None) or []:
+            if ":" in raw_h:
+                k, v = raw_h.split(":", 1)
+                auth_headers_b[k.strip()] = v.strip()
+        if getattr(args, "cookie_b", None):
+            auth_headers_b["Cookie"] = args.cookie_b.strip()
+        web_report = audit_domain(
+            target,
+            cfg,
+            progress_cb=progress_cb,
+            recheck_from=getattr(args, "recheck", None),
+            auth_headers=auth_headers or None,
+            privacy_mode=bool(getattr(args, "private", False)),
+            proxy_url=getattr(args, "proxy", None),
+            deep_browser=bool(getattr(args, "deep_browser", False)),
+            purple_team=bool(getattr(args, "purple_team", False)),
+            auth_headers_b=auth_headers_b or None,
+            timeout_seconds=getattr(args, "timeout", None),
+            max_routes=getattr(args, "max_routes", None),
+        )
+        code_target = (getattr(args, "code", None) or "").strip()
+        if code_target:
+            code_cfg = load_config(None if git.is_git_url(code_target) else os.path.abspath(code_target))
+            if args.fail_on:
+                code_cfg.fail_on = args.fail_on
+            code_report = (
+                scan_remote_repo(code_target, code_cfg, progress_cb=progress_cb)
+                if git.is_git_url(code_target)
+                else scan_working_tree(os.path.abspath(code_target), code_cfg, progress_cb=progress_cb)
+            )
+            web_report.findings.extend(code_report.findings)
+            web_report.scanner_results.extend(code_report.scanner_results)
+            web_report.files_scanned.extend(code_report.files_scanned)
+            web_report.detected_stacks = sorted(set(web_report.detected_stacks + code_report.detected_stacks))
+            web_report.duration_ms += code_report.duration_ms
+            web_report.attack_chains = [c.to_dict() for c in correlate_attack_chains(web_report.findings)]
+            web_report.policy_blocked, web_report.block_reasons = evaluate_policy(
+                web_report.findings, web_report.scanner_results, cfg
+            )
+        return web_report, cfg
 
     if git.is_git_url(target):
         cfg = load_config(None)
@@ -86,9 +158,24 @@ def _run_scan(args: argparse.Namespace, progress_cb) -> "ScanReport | int":
     return scan_staged(repo_root, cfg, progress_cb=progress_cb), cfg
 
 
+def _apply_optional_baseline(result: "ScanReport | int", args: argparse.Namespace) -> "ScanReport | int":
+    if isinstance(result, int):
+        return result
+    if getattr(args, "private", False):
+        redact_personal_data(result)
+    baseline = getattr(args, "baseline", None)
+    if baseline and os.path.isfile(baseline):
+        try:
+            apply_baseline_diff(result, baseline)
+        except (OSError, ValueError):
+            pass
+    return result
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         result, cfg = _run_scan(args, None)
+        result = _apply_optional_baseline(result, args)
         if isinstance(result, int):
             return result
         if args.output:
@@ -102,6 +189,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print_banner(console)
     with LiveScanDisplay(console) as live:
         result, cfg = _run_scan(args, live.update)
+    result = _apply_optional_baseline(result, args)
     if isinstance(result, int):
         return result
 
@@ -130,11 +218,49 @@ def cmd_scan(args: argparse.Namespace) -> int:
         with open(args.report_md, "w", encoding="utf-8") as fh:
             fh.write(render_markdown_report(report))
         console.print(f"[dim]Saved Markdown report to {args.report_md}[/dim]")
+    if getattr(args, "report_html", None):
+        with open(args.report_html, "w", encoding="utf-8") as fh:
+            fh.write(render_html_report(report))
+        console.print(f"[dim]Saved HTML team report to {args.report_html}[/dim]")
+    if getattr(args, "report_pdf", None):
+        write_pdf_report(report, args.report_pdf)
+        console.print(f"[dim]Saved PDF report to {args.report_pdf}[/dim]")
+    if getattr(args, "report_csv", None):
+        with open(args.report_csv, "w", encoding="utf-8", newline="") as fh:
+            fh.write(render_csv_report(report))
+        console.print(f"[dim]Saved CSV report to {args.report_csv}[/dim]")
+    if getattr(args, "report_triage", None):
+        out_tr = write_triage_report(report, args.report_triage)
+        console.print(f"[dim]Saved Triage report to {out_tr}[/dim]")
     if getattr(args, "sarif", None):
         with open(args.sarif, "w", encoding="utf-8") as fh:
             json.dump(report_to_sarif(report), fh, indent=2)
             fh.write("\n")
         console.print(f"[dim]Saved SARIF report to {args.sarif}[/dim]")
+    if getattr(args, "sbom", None):
+        with open(args.sbom, "w", encoding="utf-8") as fh:
+            json.dump(report_to_cyclonedx_sbom(report), fh, indent=2)
+            fh.write("\n")
+        console.print(f"[dim]Saved CycloneDX SBOM to {args.sbom}[/dim]")
+    if getattr(args, "report_pr", None):
+        with open(args.report_pr, "w", encoding="utf-8") as fh:
+            fh.write(render_pr_comment(report))
+        console.print(f"[dim]Saved PR comment summary to {args.report_pr}[/dim]")
+    if getattr(args, "notify_webhook", None):
+        sent = send_webhook_notification(report, args.notify_webhook)
+        if sent:
+            console.print("[dim]Sent webhook security alert.[/dim]")
+    if not getattr(args, "report_html", None) and not getattr(args, "report_md", None) and "PYTEST_CURRENT_TEST" not in os.environ:
+        html_path = os.path.join(os.getcwd(), "vibegate-team-report.html")
+        md_path = os.path.join(os.getcwd(), "vibegate-team-report.md")
+        try:
+            with open(html_path, "w", encoding="utf-8") as fh:
+                fh.write(render_html_report(report))
+            with open(md_path, "w", encoding="utf-8") as fh:
+                fh.write(render_markdown_report(report))
+            console.print(f"[bold cyan]Shareable Team Report saved:[/bold cyan] {html_path} & {md_path}")
+        except OSError:
+            pass
     if args.ci or args.no_tui:
         render_summary(report, console, show_reasoning=args.show_reasoning)
         if report.policy_blocked:
@@ -381,7 +507,16 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--auto-fix", action="store_true", help="Apply all available safe fixes and re-stage")
     scan.add_argument("--output", "-o", help="Save JSON scan report to a file")
     scan.add_argument("--report-md", help="Save human-readable Markdown security report to a file")
+    scan.add_argument("--report-html", help="Save shareable HTML team security report to a file")
+    scan.add_argument("--report-pdf", help="Save security report as a PDF file")
+    scan.add_argument("--report-csv", help="Save security report as a CSV file")
+    scan.add_argument("--report-triage", help="Save AppSec Triage / Bug Bounty Markdown report with Pre-Submission Review")
     scan.add_argument("--sarif", help="Save SARIF 2.1.0 report for GitHub Code Scanning / CI")
+    scan.add_argument("--sbom", help="Save CycloneDX 1.5 JSON SBOM to a file")
+    scan.add_argument("--report-pr", help="Save concise PR / Jira summary comment Markdown to a file")
+    scan.add_argument("--notify-webhook", help="Send Slack/Discord/JSON webhook alert on Critical/High or blocked gate")
+    scan.add_argument("--baseline", help="Compare against a previous JSON report to highlight new vs. fixed findings")
+    scan.add_argument("--private", action="store_true", help="Privacy Mode: scrub local user paths and personal data from reports")
     scan.add_argument("--fail-on", choices=SEVERITIES, help="Override blocking severity threshold")
     scan.set_defaults(func=cmd_scan)
 
@@ -414,8 +549,26 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--no-tui", action="store_true", help="Print summary without interactive prompt")
     audit.add_argument("--output", "-o", help="Save JSON audit report to a file")
     audit.add_argument("--report-md", help="Save human-readable Markdown security report to a file")
+    audit.add_argument("--report-html", help="Save shareable HTML team security report to a file")
+    audit.add_argument("--report-pdf", help="Save security report as a PDF file")
+    audit.add_argument("--report-csv", help="Save security report as a CSV file")
+    audit.add_argument("--report-triage", help="Save AppSec Triage / Bug Bounty Markdown report with Pre-Submission Review")
     audit.add_argument("--sarif", help="Save SARIF 2.1.0 report for GitHub Code Scanning / CI")
+    audit.add_argument("--sbom", help="Save CycloneDX 1.5 JSON SBOM to a file")
+    audit.add_argument("--report-pr", help="Save concise PR / Jira summary comment Markdown to a file")
+    audit.add_argument("--notify-webhook", help="Send Slack/Discord/JSON webhook alert on Critical/High or blocked gate")
     audit.add_argument("--recheck", help="Compare against a previous JSON report to verify which issues are fixed")
+    audit.add_argument("--header", dest="headers", action="append", help="Optional staging auth header (e.g. 'Authorization: Bearer ...'); never logged")
+    audit.add_argument("--cookie", help="Optional staging session Cookie header; never logged")
+    audit.add_argument("--header-b", dest="headers_b", action="append", help="Second test account auth header for two-account BOLA/IDOR replay")
+    audit.add_argument("--cookie-b", help="Second test account Cookie header for two-account BOLA/IDOR replay")
+    audit.add_argument("--timeout", type=float, help="HTTP request timeout in seconds for web audit")
+    audit.add_argument("--max-routes", type=int, help="Maximum same-origin routes to crawl during web audit")
+    audit.add_argument("--private", action="store_true", help="Privacy Mode: send minimal generic headers (DNT/Sec-GPC) and scrub personal data")
+    audit.add_argument("--proxy", help="Optional HTTP/SOCKS proxy URL for web audit requests")
+    audit.add_argument("--deep-browser", action="store_true", help="Optional headless browser pass to inspect localStorage/sessionStorage and runtime XHR calls")
+    audit.add_argument("--purple-team", action="store_true", help="Safe non-destructive offensive probes (XSS canary, open redirect, ACL bypass, Host header, unauth API)")
+    audit.add_argument("--code", help="Optional local repo path or Git URL to audit backend code alongside the live website")
     audit.add_argument("--fail-on", choices=SEVERITIES, help="Override blocking severity threshold")
     audit.set_defaults(
         func=lambda a: cmd_scan(
@@ -435,8 +588,26 @@ def build_parser() -> argparse.ArgumentParser:
                 auto_fix=False,
                 output=a.output,
                 report_md=a.report_md,
+                report_html=getattr(a, "report_html", None),
+                report_pdf=getattr(a, "report_pdf", None),
+                report_csv=getattr(a, "report_csv", None),
+                report_triage=getattr(a, "report_triage", None),
                 sarif=a.sarif,
+                sbom=getattr(a, "sbom", None),
+                report_pr=getattr(a, "report_pr", None),
+                notify_webhook=getattr(a, "notify_webhook", None),
                 recheck=a.recheck,
+                headers=getattr(a, "headers", None),
+                cookie=getattr(a, "cookie", None),
+                headers_b=getattr(a, "headers_b", None),
+                cookie_b=getattr(a, "cookie_b", None),
+                timeout=getattr(a, "timeout", None),
+                max_routes=getattr(a, "max_routes", None),
+                private=bool(getattr(a, "private", False)),
+                proxy=getattr(a, "proxy", None),
+                deep_browser=bool(getattr(a, "deep_browser", False)),
+                purple_team=bool(getattr(a, "purple_team", False)),
+                code=getattr(a, "code", None),
                 fail_on=a.fail_on,
                 web_audit=True,
             )

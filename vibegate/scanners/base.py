@@ -18,13 +18,19 @@ class ScanTarget:
     root: str
     files: list[str]
     version: str  # "staged" | "working tree" | "directory"
+    _read_cache: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     def read(self, rel: str) -> str:
+        cached = self._read_cache.get(rel)
+        if cached is not None:
+            return cached
         try:
             with open(os.path.join(self.root, rel), encoding="utf-8", errors="replace") as fh:
-                return fh.read()
+                content = fh.read()
         except OSError:
-            return ""
+            content = ""
+        self._read_cache[rel] = content
+        return content
 
     def line(self, rel: str, lineno: int) -> str:
         lines = self.read(rel).splitlines()

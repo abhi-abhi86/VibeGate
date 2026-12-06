@@ -76,7 +76,7 @@ menu.add_row("2)", "Local Project Folder", "Scan a local or downloaded directory
 menu.add_row("3)", "Single Local File", "Scan an unuploaded file on your system")
 menu.add_row("4)", "Enable Git Protection", "Activate automatic pre-commit & pre-push hooks globally")
 menu.add_row("5)", "Disable Git Protection", "Deactivate global pre-commit & pre-push hooks")
-menu.add_row("6)", "Hosted Website Audit", "Check live domain (.com/.in) TLS, headers, JS bundles & exposures")
+menu.add_row("6)", "Hosted Website Audit", "Check live domain (.com/.in) TLS, headers, JS bundles, exposures & Privacy Mode")
 
 console.print(Panel(menu, title="[bold magenta]Choose a Target or Action[/bold magenta]", box=box.ROUNDED, border_style="cyan", expand=False))
 PY
@@ -105,7 +105,16 @@ case "$CHOICE" in
   6)
     printf "Enter domain or URL you own/are authorized to audit (e.g. https://myapp.com): "
     IFS= read -r TARGET
-    exec "$VIBEGATE_BIN" audit "$TARGET"
+    printf "Enable Privacy Mode (minimal headers, DNT/Sec-GPC, PII scrubbed)? [Y/n]: "
+    IFS= read -r PRIV_ANS
+    case "$PRIV_ANS" in
+      [nN]|[nN][oO])
+        exec "$VIBEGATE_BIN" audit "$TARGET" --report-md "$ROOT_DIR/vibegate-audit-report.md"
+        ;;
+      *)
+        exec "$VIBEGATE_BIN" audit "$TARGET" --private --report-md "$ROOT_DIR/vibegate-audit-report.md"
+        ;;
+    esac
     ;;
   *)
     TARGET="$CHOICE"

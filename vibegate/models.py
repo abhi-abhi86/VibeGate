@@ -55,6 +55,7 @@ class Finding:
     consensus_status: str = "single"  # 2/2_safe | 2/2_vulnerable | debate_resolved | single_fallback | single
     reasoning_trace: dict[str, str] = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
+    artifacts: dict = field(default_factory=dict)
     id: str = ""
 
     def __post_init__(self) -> None:

@@ -1,0 +1,46 @@
+{
+  "name": "vibegate-security",
+  "displayName": "VibeGate Security Gate",
+  "description": "Real-time SAST, secret detection, and AI/Prompt-Injection diagnostics with 1-click fixes powered by VibeGate.",
+  "version": "0.1.0",
+  "publisher": "vibegate",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "vibegate.scanFile",
+        "title": "VibeGate: Scan Current File"
+      },
+      {
+        "command": "vibegate.applyFix",
+        "title": "VibeGate: Apply Safe Fix"
+      }
+    ],
+    "configuration": {
+      "title": "VibeGate",
+      "properties": {
+        "vibegate.executablePath": {
+          "type": "string",
+          "default": "vibegate",
+          "description": "Path to the vibegate CLI executable (e.g. /path/to/.venv/bin/vibegate)."
+        },
+        "vibegate.scanOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically scan saved files with VibeGate."
+        }
+      }
+    }
+  }
+}
+
