@@ -1,0 +1,104 @@
+rules:
+  - id: dockerfile-user-root
+    languages: [dockerfile]
+    severity: WARNING
+    message: >
+      Container runs as root: Dockerfile explicitly sets USER root, increasing blast radius if a container breakout or RCE occurs.
+    metadata:
+      cwe: "CWE-250"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "HIGH"
+      vibegate_category: "access_control"
+      vibegate_severity: "medium"
+      title: "Dockerfile runs container as USER root"
+      tags: ["iac_container_root"]
+      remediation: "Create and switch to a non-root user (e.g. USER nonroot) in the final Dockerfile stage."
+    pattern: USER root
+
+  - id: docker-compose-privileged
+    languages: [yaml]
+    paths:
+      include:
+        - "*docker-compose*.yml"
+        - "*docker-compose*.yaml"
+        - "*compose*.yml"
+        - "*compose*.yaml"
+    severity: ERROR
+    message: >
+      Docker Compose service runs with privileged: true, granting host-level kernel capabilities to the container.
+    metadata:
+      cwe: "CWE-250"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "Privileged container enabled in Docker Compose"
+      tags: ["iac_privileged"]
+      remediation: "Remove privileged: true and grant only minimal required Linux capabilities via cap_add."
+    pattern: "privileged: true"
+
+  - id: k8s-privileged-or-host-network
+    languages: [yaml]
+    severity: ERROR
+    message: >
+      Kubernetes manifest enables privileged: true or hostNetwork: true, exposing the host network namespace or kernel privileges.
+    metadata:
+      cwe: "CWE-250"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "high"
+      title: "Kubernetes privileged container or hostNetwork enabled"
+      tags: ["iac_privileged"]
+      remediation: "Set privileged: false, allowPrivilegeEscalation: false, and avoid hostNetwork: true."
+    pattern-either:
+      - pattern: |
+          securityContext:
+            ...
+            privileged: true
+      - pattern: "hostNetwork: true"
+
+  - id: terraform-public-s3-acl
+    languages: [terraform]
+    severity: ERROR
+    message: >
+      Terraform configures a public S3 bucket ACL (public-read / public-read-write), risking company-wide data exposure.
+    metadata:
+      cwe: "CWE-732"
+      owasp: "A01:2021 - Broken Access Control"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "Terraform public S3 bucket ACL configured"
+      tags: ["unauth_admin_route"]
+      remediation: "Set acl = 'private' and enable aws_s3_bucket_public_access_block."
+    pattern-either:
+      - pattern: acl = "public-read"
+      - pattern: acl = "public-read-write"
+
+  - id: terraform-open-cidr-sensitive-port
+    languages: [terraform]
+    severity: ERROR
+    message: >
+      Terraform security group exposes a sensitive administrative or database port (22, 3306, 5432, 6379) to 0.0.0.0/0.
+    metadata:
+      cwe: "CWE-284"
+      owasp: "A05:2021 - Security Misconfiguration"
+      category: "security"
+      confidence: "HIGH"
+      impact: "CRITICAL"
+      vibegate_category: "access_control"
+      vibegate_severity: "critical"
+      title: "Terraform security group exposes sensitive port to 0.0.0.0/0"
+      tags: ["unauth_admin_route"]
+      remediation: "Restrict cidr_blocks to your corporate VPN/bastion IP range instead of 0.0.0.0/0."
+    pattern-regex: "(?s)(?:from_port|to_port)\\s*=\\s*(?:22|3306|5432|6379)\\b.*?cidr_blocks\\s*=\\s*\\[\\s*\"0\\.0\\.0\\.0/0\""
+
