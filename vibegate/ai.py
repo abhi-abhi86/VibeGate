@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -183,14 +184,39 @@ def _select_batches(target: ScanTarget, secret_findings: list[Finding], cfg: Con
 
     max_files_per_batch = max(1, cfg.ai_max_files)
     max_chars_per_batch = max(1000, cfg.ai_max_chars)
+    candidate_files = [
+        rel
+        for rel in ordered
+        if (raw := target.read(rel)).strip() and _is_candidate_file(rel, raw)
+    ]
+    if not candidate_files:
+        return []
+
     batches: list[list[tuple[str, str]]] = []
+    remaining_files = candidate_files
+    if len(candidate_files) >= 2 and "hosted_site_snapshot.html" not in candidate_files:
+        from vibegate.slicer import build_connected_slices
+
+        slices, standalone = build_connected_slices(
+            target,
+            candidate_files,
+            max_chars_per_slice=max(max_chars_per_batch, 16000),
+        )
+        for sl in slices:
+            redacted_snippets: list[tuple[str, str]] = []
+            for label, body in sl.snippets:
+                clean_rel = label.split(" (ROLE:", 1)[0]
+                redacted = _redact_secret_lines(body, secrets_by_file.get(clean_rel, set()))
+                redacted_snippets.append((label, redacted))
+            if redacted_snippets:
+                batches.append(redacted_snippets)
+        remaining_files = standalone
+
     current_batch: list[tuple[str, str]] = []
     current_chars = 0
 
-    for rel in ordered:
+    for rel in remaining_files:
         raw = target.read(rel)
-        if not raw.strip() or not _is_candidate_file(rel, raw):
-            continue
         redacted = _redact_secret_lines(raw, secrets_by_file.get(rel, set()))
         numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(redacted.splitlines(), 1))
         if len(numbered) > max_chars_per_batch:
@@ -221,30 +247,39 @@ def _build_prompt(snippets: list[tuple[str, str]], stack_guidance: str = "") -> 
         "You are an expert application security reviewer. Complete ALL 5 security tasks below thoroughly — "
         "do not skip any category:\n"
         f"{stack_section}"
-        "TASK 1 (Access Control & Auth): Check every route/endpoint/form for Broken Access Control, IDOR, "
-        "missing authentication/ownership checks, privilege escalation, and missing CSRF protection.\n"
-        "TASK 2 (Injections & Traversal): Check for SQL injection, NoSQL injection, OS command injection, "
-        "SSTI, XSS, SSRF, and Path Traversal.\n"
-        "TASK 3 (Secrets, Crypto & Transport): Check for hardcoded credentials/API keys, weak cryptography "
-        "(MD5/SHA1), disabled TLS verification, insecure cookies, wildcard CORS, and debug mode enabled.\n"
-        "TASK 4 (Logic & Deserialization Bugs): Check for unsafe deserialization (pickle, yaml.load), "
-        "race conditions, swallowed exceptions, or critical business-logic bypasses.\n"
-        "TASK 5 (Explain Impact, Access & Fix): For every confirmed finding, state what happens if unfixed (`impact`), "
-        "how it can be accessed (`access_example`), and a concrete `remediation` (plus `patch_old`/`patch_new` when safe).\n"
+        "TASK 1 (BOLA / IDOR & Cross-Tenant Access Control — CWE-639): Check every route, controller, service, and query "
+        "for Broken Object Level Authorization (BOLA/IDOR): verify whether object fetches, updates, deletes, and bulk exports "
+        "scope queries by authenticated `tenant_id`, `org_id`, or `owner_id`, not just an attacker-supplied resource ID.\n"
+        "TASK 2 (TOCTOU / Race Conditions — CWE-367): Check financial, credit, balance, coupon, inventory, and refund flows "
+        "for non-atomic read-modify-write / check-then-act patterns outside atomic DB transactions or row-level locks "
+        "(`with_for_update()`, `SELECT ... FOR UPDATE`, atomic conditional `UPDATE ... WHERE balance >= amount`).\n"
+        "TASK 3 (Mass Assignment / BOPLA — CWE-915): Check whether raw request JSON/body (`**request.json`, `Model(**payload)`, "
+        "`Object.assign(user, req.body)`) can bind privileged attributes (`role`, `is_admin`, `plan`, `price`, `subscription_status`, `verified`).\n"
+        "TASK 4 (Auth, Crypto, Webhook & Injection Bypasses — CWE-347 / CWE-287): Check for missing HMAC/Stripe/GitHub webhook "
+        "signature verification (or non-constant-time comparison instead of `hmac.compare_digest`), JWT `alg=none` / "
+        "`verify_signature=False` / unverified `jwt.decode`, hardcoded signing secrets, SQLi, SSTI, SSRF, and unsafe deserialization.\n"
+        "TASK 5 (Novel / Zero-Day Logic, Fail-Open & Safety-Critical Flaws): Look beyond known patterns for novel zero-day bugs "
+        "in custom code: fail-open auth/validation (`except: return True`), missing state-machine checks, integer/precision/unit errors "
+        "in financial or safety-critical calculations, and missing rate limits on OTP/reset/auth flows — ONLY if directly proven by the lines.\n"
+        "TASK 6 (Execution Path, Impact, Access & Fix): Trace cross-file `execution_path`, state `impact`, `access_example`, "
+        "and a concrete `remediation` + `exact_fix` (plus `patch_old`/`patch_new` when safe).\n"
         "Rules:\n"
         "- Inspect EVERY provided file and EVERY function/route/line from top to bottom.\n"
         "- Do NOT stop after finding an issue in one file — list ALL distinct vulnerabilities and serious bugs across ALL provided files.\n"
         "- Only report genuine, concrete vulnerabilities or bugs actually present in the provided lines; never guess or invent issues.\n"
+        "- If evidence is missing or uncertain, state 'Not confirmed' / 'The scan confirms this condition but cannot determine its underlying cause' rather than guessing.\n"
         "- In `reasoning`, cite the specific files, functions/routes, and checks you observed.\n"
         "- Return ONLY a strict JSON object with keys:\n"
         '  {"is_vulnerable": bool, "findings": [...], "reasoning": "2-3 sentence grounded explanation"}\n'
         "- Each finding object in findings must have:\n"
         "  file (string), start_line (int), end_line (int),\n"
-        "  category (one of: access_control, injection, secret, bug, other),\n"
-        "  severity (critical|high|medium|low|info), confidence (high|medium|low),\n"
+        "  category (one of: bola_idor, toctou_race, mass_assignment, auth_webhook_bypass, access_control, injection, secret, bug, other),\n"
+        "  cwe (string, e.g. CWE-639), confidence (HIGH|MEDIUM|LOW),\n"
+        "  execution_path (ordered list of 'file:line' strings tracing cross-file flow),\n"
         "  title (string), evidence (exact code quote from the file), explanation (1-2 sentences),\n"
         "  impact (1 sentence on the real-world threat in this code), remediation (1-2 sentences),\n"
-        "  access_example (short 1-line example of how an attacker accesses/exploits it, e.g. \"?id=1' OR '1'='1' --\" or \"?q=<script>alert(1)</script>\" or \"GET /api/user/2 without auth\"),\n"
+        "  exact_fix (minimal concrete code patch referencing actual symbols),\n"
+        "  access_example (short 1-line example of how an attacker accesses/exploits it, e.g. \"?id=1' OR '1'='1' --\" or \"GET /api/user/2 without auth\"),\n"
         "  patch_old (optional exact existing line(s) to replace), patch_new (optional replacement line(s)).\n"
         "- If the code has no security vulnerabilities or serious bugs, set is_vulnerable=false and findings=[].\n\n"
         f"{files_block}"
@@ -273,7 +308,7 @@ def _build_judge_prompt(
 
 
 def _resolve_valid_file(raw_file: str, valid_files: set[str]) -> str | None:
-    rel = raw_file.strip().lstrip("./")
+    rel = raw_file.split(" (ROLE:", 1)[0].strip().lstrip("./")
     if rel in valid_files:
         return rel
     if raw_file.strip() in valid_files:
@@ -284,7 +319,23 @@ def _resolve_valid_file(raw_file: str, valid_files: set[str]) -> str | None:
     return None
 
 
-def _parse_verdict(raw_text: str, valid_files: set[str], scanned_version: str) -> tuple[bool, list[Finding], str]:
+def _evidence_matches_file(evidence: str, file_text: str) -> bool:
+    """Verify an AI-quoted evidence snippet actually appears in the scanned file (prevents fabricated quotes)."""
+    ev = " ".join(evidence.split())
+    if len(ev) < 4 or not file_text:
+        return True
+    # Strip line-number prefixes (`12: `) from numbered snippets before comparing
+    unnumbered = "\n".join(re.sub(r"^\d+:\s?", "", ln) for ln in file_text.splitlines())
+    norm_file = " ".join(unnumbered.split())
+    return ev in norm_file
+
+
+def _parse_verdict(
+    raw_text: str,
+    valid_files: set[str],
+    scanned_version: str,
+    snippet_texts: dict[str, str] | None = None,
+) -> tuple[bool, list[Finding], str]:
     text = raw_text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
@@ -304,30 +355,53 @@ def _parse_verdict(raw_text: str, valid_files: set[str], scanned_version: str) -
         rel = _resolve_valid_file(str(it.get("file", "")), valid_files)
         if not rel:
             continue
+        ev_str = str(it.get("evidence") or "").strip()
+        if snippet_texts is not None and rel in snippet_texts and ev_str and not _evidence_matches_file(ev_str, snippet_texts[rel]):
+            continue
         sev = str(it.get("severity", "medium")).lower()
         if sev not in SEVERITIES:
             sev = "medium"
         conf = str(it.get("confidence", "medium")).lower()
         if conf not in CONFIDENCES:
             conf = "medium"
+        if conf == "low":
+            continue
         start = max(1, int(it.get("start_line") or 1))
         end = max(start, int(it.get("end_line") or start))
-        cat = str(it.get("category", "other")).lower()
-        if cat not in CATEGORIES or cat == "dependency":
-            cat = "access_control" if any(k in str(it.get("title", "")).lower() for k in ("auth", "idor", "access")) else "other"
+        raw_cat = str(it.get("category", "other")).lower()
+        tag_map = {
+            "bola_idor": ("access_control", "bola_idor"),
+            "toctou_race": ("bug", "toctou_race"),
+            "mass_assignment": ("access_control", "mass_assignment"),
+            "auth_webhook_bypass": ("access_control", "auth_webhook_bypass"),
+        }
+        if raw_cat in tag_map:
+            cat, norm_tag = tag_map[raw_cat]
+        else:
+            cat = raw_cat
+            norm_tag = ""
+            if cat not in CATEGORIES or cat == "dependency":
+                cat = "access_control" if any(k in str(it.get("title", "")).lower() for k in ("auth", "idor", "access")) else "other"
         raw_title = str(it.get("title") or "Potential security vulnerability")[:120]
         extra = {}
         if it.get("impact"):
             extra["impact"] = str(it["impact"])[:300]
         if it.get("access_example"):
             extra["access_example"] = str(it["access_example"])[:200]
+        if it.get("cwe"):
+            extra["cwe"] = str(it["cwe"])[:32]
+        if it.get("execution_path") and isinstance(it["execution_path"], list):
+            extra["execution_path"] = [str(p)[:160] for p in it["execution_path"][:12]]
+        if it.get("exact_fix"):
+            extra["exact_fix"] = str(it["exact_fix"])[:600]
         if it.get("patch_old") and it.get("patch_new"):
             extra["patch_old"] = str(it["patch_old"])
             extra["patch_new"] = str(it["patch_new"])
+        artifacts = {"files": [rel], "tags": [norm_tag]} if norm_tag else {"files": [rel]}
         findings.append(
             Finding(
                 source="ai-review",
-                rule_id=f"ai-{cat}",
+                rule_id=f"ai-{norm_tag or cat}",
                 category=cat,
                 severity=sev,
                 confidence=conf,
@@ -343,15 +417,36 @@ def _parse_verdict(raw_text: str, valid_files: set[str], scanned_version: str) -
                 verification_note="AI candidate finding; verify against your application logic and tests.",
                 scanned_version=scanned_version,
                 extra=extra,
+                artifacts=artifacts,
             )
         )
-    is_vuln = bool(data.get("is_vulnerable", bool(findings)))
+    is_vuln = bool(data.get("is_vulnerable", bool(findings))) and bool(findings or not items)
     if not is_vuln:
         findings = []
     return is_vuln, findings, reasoning
 
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+_KEY_COOLDOWNS: dict[str, float] = {}  # sha256(key) -> monotonic expiry timestamp
+_AI_RESPONSE_CACHE: dict[str, tuple[float, tuple[bool, list[Finding], str]]] = {}
+_CACHE_TTL_SECONDS = 600.0
+
+
+def _key_fingerprint(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def _is_key_in_cooldown(api_key: str) -> bool:
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    exp = _KEY_COOLDOWNS.get(_key_fingerprint(api_key), 0.0)
+    return time.monotonic() < exp
+
+
+def _mark_key_cooldown(api_key: str, seconds: float) -> None:
+    if "PYTEST_CURRENT_TEST" in os.environ or not api_key:
+        return
+    _KEY_COOLDOWNS[_key_fingerprint(api_key)] = time.monotonic() + max(1.0, seconds)
 
 
 def _sanitize_error_text(msg: str, api_key: str = "") -> str:
@@ -364,6 +459,25 @@ def _sanitize_error_text(msg: str, api_key: str = "") -> str:
     return cleaned
 
 
+def _is_insufficient_quota_error(resp: httpx.Response) -> bool:
+    """Return True when an HTTP 429 response indicates exhausted billing/quota rather than a transient RPM/TPM limit."""
+    try:
+        body = resp.json()
+        err = body.get("error", {}) if isinstance(body, dict) else {}
+        code = str(err.get("code") or "").lower()
+        etype = str(err.get("type") or "").lower()
+        msg = str(err.get("message") or "").lower()
+        if "insufficient_quota" in (code, etype) or "exceeded your current quota" in msg or "billing" in msg:
+            return True
+    except Exception:
+        pass
+    try:
+        txt = (resp.text or "").lower()
+        return "insufficient_quota" in txt or "exceeded your current quota" in txt
+    except Exception:
+        return False
+
+
 def _classify_provider_error(exc: Exception, timeout: float, api_key: str = "") -> str:
     """Return a clear, safe, non-leaking error description for provider failures."""
     if isinstance(exc, httpx.TimeoutException):
@@ -373,7 +487,9 @@ def _classify_provider_error(exc: Exception, timeout: float, api_key: str = "") 
         if code in (401, 403):
             return f"authentication failed (HTTP {code} — check API key)"
         if code == 429:
-            return "rate limited or quota exceeded (HTTP 429)"
+            if _is_insufficient_quota_error(exc.response):
+                return "quota exceeded (insufficient credits / check billing — HTTP 429)"
+            return "rate limited (HTTP 429)"
         if code >= 500:
             return f"provider outage (HTTP {code})"
         return f"HTTP {code} (request rejected)"
@@ -390,7 +506,7 @@ def _post_with_retry(
     headers: dict[str, str],
     timeout: float,
     api_key: str = "",
-    max_retries: int = 1,
+    max_retries: int = 2,
 ) -> httpx.Response:
     """POST to an LLM provider with bounded retry ONLY for transient failures (429/5xx/timeout/connect)."""
     attempt = 0
@@ -400,10 +516,27 @@ def _post_with_retry(
             resp.raise_for_status()
             return resp
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in _TRANSIENT_HTTP_CODES and attempt < max_retries:
+            code = exc.response.status_code
+            if code in (401, 403):
+                _mark_key_cooldown(api_key, 300.0)
+                raise
+            if code == 429 and _is_insufficient_quota_error(exc.response):
+                _mark_key_cooldown(api_key, 300.0)
+                raise
+            if code in _TRANSIENT_HTTP_CODES and attempt < max_retries:
                 attempt += 1
-                time.sleep(0.35 * attempt)
+                delay = 0.35 * attempt
+                if code == 429:
+                    ra = exc.response.headers.get("retry-after", "").strip()
+                    try:
+                        delay = min(4.0, max(0.3, float(ra)))
+                    except ValueError:
+                        delay = 0.8 * attempt
+                    _mark_key_cooldown(api_key, max(15.0, delay))
+                time.sleep(delay)
                 continue
+            if code == 429:
+                _mark_key_cooldown(api_key, 30.0)
             raise
         except (httpx.TimeoutException, httpx.ConnectError):
             if attempt < max_retries:
@@ -413,22 +546,44 @@ def _post_with_retry(
             raise
 
 
+_GEMINI_FALLBACK_MODELS = ("gemini-2.0-flash", "gemini-flash-lite-latest")
+_OPENAI_FALLBACK_MODELS = ("gpt-4.1-mini", "gpt-4o", "gpt-3.5-turbo")
+
+
 def _call_gemini(prompt: str, api_key: str, model: str, valid_files: set[str], scanned_version: str, timeout: float) -> tuple[bool, list[Finding], str]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
-    resp = _post_with_retry(
-        url,
-        payload,
-        {"Content-Type": "application/json", "x-goog-api-key": api_key},
-        timeout,
-        api_key=api_key,
-    )
-    body = resp.json()
-    text = body["candidates"][0]["content"]["parts"][0]["text"]
-    return _parse_verdict(text, valid_files, scanned_version)
+    models_to_try = [model] + [m for m in _GEMINI_FALLBACK_MODELS if m != model]
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(models_to_try):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+        try:
+            resp = _post_with_retry(
+                url,
+                payload,
+                {"Content-Type": "application/json", "x-goog-api-key": api_key},
+                timeout,
+                api_key=api_key,
+            )
+            body = resp.json()
+            text = body["candidates"][0]["content"]["parts"][0]["text"]
+            return _parse_verdict(text, valid_files, scanned_version)
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            # Only fall back to alternate Gemini models on transient outage / rate limit / deprecated model ID (not 401/403)
+            if exc.response.status_code in (404, 429, 500, 502, 503, 504) and idx + 1 < len(models_to_try):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _candidate_openai_compat_models(url: str, model: str) -> list[str]:
+    if url.startswith("https://api.openai.com/"):
+        return [model] + [m for m in _OPENAI_FALLBACK_MODELS if m != model]
+    return [model]
 
 
 def _call_openai_compat(
@@ -440,25 +595,39 @@ def _call_openai_compat(
     scanned_version: str,
     timeout: float,
 ) -> tuple[bool, list[Finding], str]:
-    payload = {
-        "model": model,
-        "temperature": 0.1,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": "You are an application security reviewer. Output strict JSON only."},
-            {"role": "user", "content": prompt},
-        ],
-    }
-    resp = _post_with_retry(
-        url,
-        payload,
-        {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        timeout,
-        api_key=api_key,
-    )
-    body = resp.json()
-    text = body["choices"][0]["message"]["content"]
-    return _parse_verdict(text, valid_files, scanned_version)
+    models_to_try = _candidate_openai_compat_models(url, model)
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(models_to_try):
+        payload = {
+            "model": candidate_model,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "You are an application security reviewer. Output strict JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        try:
+            resp = _post_with_retry(
+                url,
+                payload,
+                {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                timeout,
+                api_key=api_key,
+            )
+            body = resp.json()
+            text = body["choices"][0]["message"]["content"]
+            return _parse_verdict(text, valid_files, scanned_version)
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            code = exc.response.status_code
+            if code == 429 and _is_insufficient_quota_error(exc.response):
+                raise
+            if code in (404, 429, 500, 502, 503, 504) and idx + 1 < len(models_to_try):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _call_groq(prompt: str, api_key: str, model: str, valid_files: set[str], scanned_version: str, timeout: float) -> tuple[bool, list[Finding], str]:
@@ -506,25 +675,56 @@ def _call_anthropic(
 
 def _call_provider_raw(prov: AIProvider, prompt: str, timeout: float) -> str:
     if prov.kind == "gemini":
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{prov.model}:generateContent"
         payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}}
-        resp = _post_with_retry(url, payload, {"Content-Type": "application/json", "x-goog-api-key": prov.api_key}, timeout, api_key=prov.api_key)
-        return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        models_to_try = [prov.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != prov.model]
+        last_exc: Exception | None = None
+        for idx, candidate_model in enumerate(models_to_try):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+            try:
+                resp = _post_with_retry(url, payload, {"Content-Type": "application/json", "x-goog-api-key": prov.api_key}, timeout, api_key=prov.api_key)
+                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if exc.response.status_code in (404, 429, 500, 502, 503, 504) and idx + 1 < len(models_to_try):
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
     if prov.kind == "anthropic":
         payload = {"model": prov.model, "max_tokens": 2048, "temperature": 0.2, "messages": [{"role": "user", "content": prompt}]}
         resp = _post_with_retry(prov.url, payload, {"Content-Type": "application/json", "x-api-key": prov.api_key, "anthropic-version": "2023-06-01"}, timeout, api_key=prov.api_key)
         return resp.json()["content"][0]["text"]
-    payload = {
-        "model": prov.model,
-        "temperature": 0.2,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": "You are an application security reviewer. Output strict JSON only."},
-            {"role": "user", "content": prompt},
-        ],
-    }
-    resp = _post_with_retry(prov.url, payload, {"Content-Type": "application/json", "Authorization": f"Bearer {prov.api_key}"}, timeout, api_key=prov.api_key)
-    return resp.json()["choices"][0]["message"]["content"]
+    models_to_try = _candidate_openai_compat_models(prov.url, prov.model)
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(models_to_try):
+        payload = {
+            "model": candidate_model,
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "You are an application security reviewer. Output strict JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        try:
+            resp = _post_with_retry(
+                prov.url,
+                payload,
+                {"Content-Type": "application/json", "Authorization": f"Bearer {prov.api_key}"},
+                timeout,
+                api_key=prov.api_key,
+            )
+            return resp.json()["choices"][0]["message"]["content"]
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            code = exc.response.status_code
+            if code == 429 and _is_insufficient_quota_error(exc.response):
+                raise
+            if code in (404, 429, 500, 502, 503, 504) and idx + 1 < len(models_to_try):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _call_provider(
@@ -533,12 +733,29 @@ def _call_provider(
     valid_files: set[str],
     scanned_version: str,
     timeout: float,
+    snippet_texts: dict[str, str] | None = None,
 ) -> tuple[bool, list[Finding], str]:
+    cache_enabled = "PYTEST_CURRENT_TEST" not in os.environ
+    cache_key = hashlib.sha256(f"{provider.kind}:{provider.model}:{prompt}".encode("utf-8")).hexdigest()
+    if cache_enabled and cache_key in _AI_RESPONSE_CACHE:
+        exp, cached = _AI_RESPONSE_CACHE[cache_key]
+        if time.monotonic() < exp:
+            return cached
+
     if provider.kind == "gemini":
-        return _call_gemini(prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
-    if provider.kind == "anthropic":
-        return _call_anthropic(provider.url, prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
-    return _call_openai_compat(provider.url, prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
+        res = _call_gemini(prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
+    elif provider.kind == "anthropic":
+        res = _call_anthropic(provider.url, prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
+    else:
+        res = _call_openai_compat(provider.url, prompt, provider.api_key, provider.model, valid_files, scanned_version, timeout)
+
+    if snippet_texts is not None and res[1]:
+        verified = [f for f in res[1] if _evidence_matches_file(f.evidence, snippet_texts.get(f.file, ""))]
+        res = (bool(verified), verified, res[2])
+
+    if cache_enabled:
+        _AI_RESPONSE_CACHE[cache_key] = (time.monotonic() + _CACHE_TTL_SECONDS, res)
+    return res
 
 
 def _build_multi_judge_prompt(
@@ -568,21 +785,48 @@ def _build_multi_judge_prompt(
 def _build_quarrel_prompt(
     snippets: list[tuple[str, str]],
     verdicts: list[tuple[str, bool, list[Finding], str]],
+    asker_name: str = "",
+    peer_names: list[str] | None = None,
 ) -> str:
     files_block = "\n\n".join(f"=== FILE: {rel} ===\n{body}" for rel, body in snippets)
     opinions = "\n".join(
         f"- {pname} ({'VULNERABLE' if is_v else 'SAFE'}, {len(flist)} finding(s)): {reason}"
         for pname, is_v, flist, reason in verdicts
     )
+    peers_txt = ", ".join(p for p in (peer_names or []) if p != asker_name) or "peer models"
     return (
-        "You are an adversarial peer reviewer cross-examining the other AI models' findings below.\n"
-        "Do NOT repeat a generic checklist. Pick the sharpest disagreement, weak assumption, or unverified claim "
-        "in the other models' reasoning, formulate a specific challenge question (`challenge_question`) against them, "
-        "and state your rebuttal (`reasoning`) strictly grounded in the observed evidence.\n\n"
+        f"You are {asker_name or 'an AI security reviewer'} conducting adversarial peer cross-examination of {peers_txt}.\n"
+        "You MUST generate EXACTLY 10 original, deep, evidence-grounded security questions YOURSELF (do NOT use generic boilerplate) "
+        "based on the provided code/audit snapshot and Round 1 reports to challenge the other model(s) on assumptions, "
+        "missing controls, exploitability, and root causes.\n\n"
         f"ROUND 1 REPORTS:\n{opinions}\n\n"
         "Return ONLY a strict JSON object:\n"
-        '{"challenge_question": "specific question challenging another model claim", '
-        '"is_vulnerable": bool, "findings": [...], "reasoning": "evidence-backed rebuttal"}\n\n'
+        '{"challenge_question": "summary of your main challenge", '
+        '"questions": [{"topic": "vulnerability/topic name", "question": "your specific question #1..#10 to peer models"}], '
+        '"topic_debates": [{"topic": "vulnerability/topic name", "question_asked": "specific question to peers", "reasoning": "your evidence-backed reasoning"}], '
+        '"is_vulnerable": bool, "findings": [...], "reasoning": "overall evidence-backed rebuttal"}\n\n'
+        f"{files_block}"
+    )
+
+
+def _build_peer_answers_prompt(
+    snippets: list[tuple[str, str]],
+    responder_name: str,
+    incoming_questions: list[dict],
+) -> str:
+    files_block = "\n\n".join(f"=== FILE: {rel} ===\n{body}" for rel, body in snippets)
+    q_lines = "\n".join(
+        f"{idx}. [Asked by {q.get('asker', 'peer')} | Topic: {q.get('topic', 'General')}]: {q.get('question', '')}"
+        for idx, q in enumerate(incoming_questions, 1)
+    )
+    return (
+        f"You are {responder_name}. Answer ALL {len(incoming_questions)} peer cross-examination questions below.\n"
+        "For EVERY question, provide a concrete, evidence-grounded answer citing observed code/headers/findings "
+        "(or explicitly state 'Not confirmed' if evidence is missing — never guess).\n\n"
+        f"PEER QUESTIONS TO ANSWER ({len(incoming_questions)}):\n{q_lines}\n\n"
+        "Return ONLY a strict JSON object:\n"
+        '{"answers": [{"asker": "peer model name", "topic": "topic name", "question": "question text", "answer": "evidence-backed answer"}], '
+        '"reasoning": "1-2 sentence summary after answering all questions"}\n\n'
         f"{files_block}"
     )
 
@@ -617,23 +861,35 @@ def _run_n_provider_consensus(
     always_refine: bool = False,
 ) -> AIReviewResult:
     """Run all N configured API keys/providers concurrently and synthesize a consensus verdict."""
-    valid_files = {rel for rel, _ in snippets}
+    valid_files = {rel.split(" (ROLE:", 1)[0] for rel, _ in snippets}
+    snippet_texts = {rel.split(" (ROLE:", 1)[0]: body for rel, body in snippets}
     files_list = ", ".join(sorted(valid_files))
     prompt = _build_prompt(snippets, stack_guidance=stack_guidance)
+    red_prompt = (
+        prompt
+        + "\n\nPERSONA: RED-TEAM ATTACKER — Think like a hacker. Focus on exploit paths, auth/IDOR bypasses, injection chains, SSRF, and privilege escalation."
+    )
+    blue_prompt = (
+        prompt
+        + "\n\nPERSONA: BLUE-TEAM DEFENDER — Verify real exploitability, check PII/session/secret leaks, and provide minimal safe fixes."
+    )
     question = f"Review {files_list} for security vulnerabilities, auth/IDOR gaps, and code bugs."
     emit("ai_start", f"Multi-Key Consensus ({len(providers)} key(s)): {question}")
 
     verdicts: list[tuple[AIProvider, bool, list[Finding], str]] = []
     errors: list[tuple[AIProvider, str]] = []
+    role_map = {
+        p.name: ("RED-TEAM" if idx % 2 == 0 else "BLUE-TEAM")
+        for idx, p in enumerate(providers)
+    }
 
-    def _ask(prov: AIProvider):
-        return prov, _call_provider(prov, prompt, valid_files, scanned_version, per_call_timeout)
+    def _dispatch_provider(idx_prov: tuple[int, AIProvider]):
+        idx, p = idx_prov
+        p_prompt = prompt if len(providers) < 2 else (red_prompt if idx % 2 == 0 else blue_prompt)
+        return _safe_call_provider(p, p_prompt, valid_files, scanned_version, per_call_timeout, snippet_texts=snippet_texts)
 
     with ThreadPoolExecutor(max_workers=min(12, len(providers))) as pool:
-        for prov, outcome in pool.map(
-            lambda p: _safe_call_provider(p, prompt, valid_files, scanned_version, per_call_timeout),
-            providers,
-        ):
+        for prov, outcome in pool.map(_dispatch_provider, enumerate(providers)):
             if isinstance(outcome, str):
                 errors.append((prov, outcome))
             else:
@@ -642,12 +898,14 @@ def _run_n_provider_consensus(
 
     if not verdicts:
         ms = int((time.monotonic() - start) * 1000)
+        fail_trace = {p.name: f"unavailable ({e})" for p, e in errors}
         summary_err = "; ".join(f"{p.name}: {e}" for p, e in errors[:3])
-        return AIReviewResult("unavailable", [], f"All {len(providers)} AI key(s) failed ({summary_err})", ms)
+        return AIReviewResult("unavailable", [], f"All {len(providers)} AI key(s) failed ({summary_err})", ms, "single", fail_trace)
 
     trace: dict[str, str] = {"consensus_q": question}
     for prov, is_v, flist, reason in verdicts:
-        trace[prov.name] = f"[{'VULNERABLE' if is_v else 'SAFE'} · {len(flist)} finding(s)] {reason}"
+        role_tag = f"[{role_map.get(prov.name, 'REVIEW')}] " if len(providers) >= 2 else ""
+        trace[prov.name] = f"{role_tag}[{'VULNERABLE' if is_v else 'SAFE'} · {len(flist)} finding(s)] {reason}"
     for prov, err in errors:
         trace[prov.name] = f"fallback ({err})"
 
@@ -668,29 +926,139 @@ def _run_n_provider_consensus(
         _attach_consensus(merged, status, trace)
         return AIReviewResult("ok", merged, f"{total_ok}/{len(providers)} AI key(s) found {len(merged)} issue(s)", ms, status, trace)
 
-    # Disagreement among N providers (or always_refine for hosted web) -> Cross-Examination Quarrel + Refined Synthesis
+    # Disagreement among N providers (or always_refine for hosted web) -> Each model asks 10 questions & gives 10 answers -> Conclusion
     quarrel_note = ""
-    if always_refine and total_ok >= 1:
-        challenger = verdicts[1][0] if total_ok >= 2 else verdicts[0][0]
-        q_prompt = _build_quarrel_prompt(
-            snippets,
-            [(p.name, is_v, flist, reason) for p, is_v, flist, reason in verdicts],
-        )
-        mode_lbl = "Cross-Examination" if total_ok >= 2 else "Adversarial Self-Check"
-        emit("ai_start", f"{mode_lbl} ({challenger.name}) challenging Round 1 report(s)...")
-        try:
-            q_raw = _call_provider_raw(challenger, q_prompt, per_call_timeout)
-            q_data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", q_raw.strip(), flags=re.DOTALL))
-            c_question = str(q_data.get("challenge_question") or "").strip()
-            c_rebuttal = str(q_data.get("reasoning") or "").strip()
-            if c_question:
-                who = f"{challenger.name} challenges peers" if total_ok >= 2 else f"{challenger.name} self-challenge"
-                trace["quarrel_q"] = f"{who}: {c_question}"
-            if c_rebuttal:
-                trace["quarrel"] = c_rebuttal
-            quarrel_note = f"{trace.get('quarrel_q', '')}\nRebuttal: {c_rebuttal}".strip()
-        except Exception as q_exc:
-            trace["quarrel"] = f"cross-examination skipped ({_classify_provider_error(q_exc, per_call_timeout, challenger.api_key)})"
+    if (always_refine and total_ok >= 1) or total_ok >= 2:
+        verdict_summary = [(p.name, is_v, flist, reason) for p, is_v, flist, reason in verdicts]
+        participating = [p for p, _, _, _ in verdicts]
+        peer_names = [p.name for p in participating]
+        emit("ai_start", f"Round 2: {len(participating)} model(s) generating 10 peer questions each...")
+
+        def _run_questions_for(prov: AIProvider):
+            q_prompt = _build_quarrel_prompt(
+                snippets,
+                verdict_summary,
+                asker_name=prov.name,
+                peer_names=peer_names,
+            )
+            try:
+                q_raw = _call_provider_raw(prov, q_prompt, per_call_timeout)
+                q_data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", q_raw.strip(), flags=re.DOTALL))
+                return prov, q_data, None
+            except Exception as q_exc:
+                return prov, None, _classify_provider_error(q_exc, per_call_timeout, prov.api_key)
+
+        clean_debates: list[dict] = []
+        q_parts: list[str] = []
+        r_parts: list[str] = []
+        asked_by_model: dict[str, list[dict]] = {}
+
+        with ThreadPoolExecutor(max_workers=min(8, len(participating))) as q_pool:
+            for prov, q_data, q_err in q_pool.map(_run_questions_for, participating):
+                if q_err or not isinstance(q_data, dict):
+                    if q_err:
+                        r_parts.append(f"[{prov.name}] cross-examination unavailable ({q_err})")
+                    continue
+                c_question = str(q_data.get("challenge_question") or "").strip()
+                c_rebuttal = str(q_data.get("reasoning") or "").strip()
+                if c_question:
+                    q_parts.append(f"[{prov.name}] {c_question}")
+                if c_rebuttal:
+                    r_parts.append(f"[{prov.name}] {c_rebuttal}")
+
+                model_qs: list[dict] = []
+                raw_qs = q_data.get("questions")
+                if isinstance(raw_qs, list):
+                    for item in raw_qs[:10]:
+                        if isinstance(item, dict) and (item.get("question") or item.get("question_asked")):
+                            model_qs.append({
+                                "asker": prov.name,
+                                "topic": str(item.get("topic") or "Security Audit")[:120],
+                                "question": str(item.get("question") or item.get("question_asked"))[:240],
+                            })
+                        elif isinstance(item, str) and item.strip():
+                            model_qs.append({
+                                "asker": prov.name,
+                                "topic": "Security Audit",
+                                "question": item.strip()[:240],
+                            })
+
+                raw_debates = q_data.get("topic_debates")
+                if isinstance(raw_debates, list):
+                    for item in raw_debates:
+                        if isinstance(item, dict) and item.get("topic"):
+                            q_txt = str(item.get("question_asked") or c_question)[:240]
+                            if not model_qs and q_txt:
+                                model_qs.append({"asker": prov.name, "topic": str(item.get("topic"))[:120], "question": q_txt})
+                            clean_debates.append({
+                                "topic": str(item.get("topic"))[:120],
+                                "challenger": prov.name,
+                                "question_asked": q_txt,
+                                "reasoning": str(item.get("reasoning") or c_rebuttal)[:320],
+                            })
+                if model_qs:
+                    asked_by_model[prov.name] = model_qs[:10]
+
+        # Round 3: Every participating model answers 10 questions generated by the other model(s)
+        if asked_by_model:
+            emit("ai_start", f"Round 3: {len(participating)} model(s) answering peer questions...")
+
+            def _run_answers_for(prov: AIProvider):
+                peer_qs = [q for asker, qs in asked_by_model.items() if asker != prov.name for q in qs]
+                if not peer_qs:
+                    peer_qs = asked_by_model.get(prov.name, [])
+                if not peer_qs:
+                    return prov, None, None
+                # Cap at 10 questions per peer response round so each model delivers up to 10 answers concisely
+                batch_qs = peer_qs[:10]
+                a_prompt = _build_peer_answers_prompt(snippets, prov.name, batch_qs)
+                try:
+                    a_raw = _call_provider_raw(prov, a_prompt, per_call_timeout)
+                    a_data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", a_raw.strip(), flags=re.DOTALL))
+                    return prov, a_data, None
+                except Exception as a_exc:
+                    return prov, None, _classify_provider_error(a_exc, per_call_timeout, prov.api_key)
+
+            qa_debates: list[dict] = []
+            with ThreadPoolExecutor(max_workers=min(8, len(participating))) as a_pool:
+                for prov, a_data, a_err in a_pool.map(_run_answers_for, participating):
+                    if a_err or not isinstance(a_data, dict):
+                        if a_err:
+                            r_parts.append(f"[{prov.name}] peer answers unavailable ({a_err})")
+                        continue
+                    ans_summary = str(a_data.get("reasoning") or "").strip()
+                    if ans_summary:
+                        r_parts.append(f"[{prov.name} Answers] {ans_summary}")
+                    raw_ans = a_data.get("answers")
+                    if isinstance(raw_ans, list):
+                        for item in raw_ans[:10]:
+                            if isinstance(item, dict) and item.get("answer"):
+                                qa_debates.append({
+                                    "topic": str(item.get("topic") or "Peer Q&A")[:120],
+                                    "challenger": str(item.get("asker") or "peer")[:40],
+                                    "responder": prov.name,
+                                    "question_asked": str(item.get("question") or "")[:240],
+                                    "reasoning": str(item.get("answer") or "")[:320],
+                                })
+            if qa_debates:
+                clean_debates = qa_debates
+
+        if clean_debates:
+            clean_debates.sort(key=lambda d: (d["topic"].lower(), d["challenger"], d.get("responder", "")))
+            trace["topic_debates_json"] = json.dumps(clean_debates)
+        if q_parts:
+            trace["quarrel_q"] = " | ".join(q_parts)
+        if r_parts:
+            trace["quarrel"] = " | ".join(r_parts)
+        if not q_parts and not r_parts:
+            trace["quarrel"] = "cross-examination skipped (no model responses)"
+        quarrel_note = f"{trace.get('quarrel_q', '')}\nRebuttal: {trace.get('quarrel', '')}".strip()
+        if clean_debates:
+            qa_lines = "\n".join(
+                f"- [{d.get('challenger')} -> {d.get('responder', 'peers')}] ({d.get('topic')}) Q: {d.get('question_asked')} | A: {d.get('reasoning')}"
+                for d in clean_debates[:30]
+            )
+            quarrel_note = f"{quarrel_note}\nMODEL Q&A EXCHANGE:\n{qa_lines}".strip()
 
     judge_prov = verdicts[0][0]
     judge_prompt = _build_multi_judge_prompt(
@@ -717,11 +1085,30 @@ def _run_n_provider_consensus(
             trace,
         )
     except Exception as exc:
-        trace["judge"] = f"judge fallback ({type(exc).__name__}: {exc})"
+        err_lbl = _classify_provider_error(exc, per_call_timeout, judge_prov.api_key)
+        if always_refine:
+            # Synthesize a clean fallback from the completed Round 1 + Quarrel outputs without leaking raw URLs
+            parts = [f"Synthesis model unavailable ({err_lbl})."]
+            if trace.get("quarrel"):
+                parts.append(trace["quarrel"])
+            elif verdicts:
+                parts.append(verdicts[0][3])
+            trace["refined_answer"] = " ".join(parts)
+        else:
+            trace["judge"] = f"judge fallback ({err_lbl})"
         merged = _deduplicate_findings([f for _, _, flist, _ in vuln_votes for f in flist]) if len(vuln_votes) >= len(safe_votes) else []
         _attach_consensus(merged, "single_fallback", trace)
         ms = int((time.monotonic() - start) * 1000)
         return AIReviewResult("ok", merged, f"Majority vote across {total_ok} AI key(s)", ms, "single_fallback", trace)
+
+
+_DEAD_KEY_LOCK = __import__("threading").Lock()
+_PERMANENT_DEAD_KEYS: set[str] = set()  # sha256(key) -> quarantined for auth/billing failures during run
+
+
+def _is_permanent_auth_or_quota_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return any(k in low for k in ("401", "403", "insufficient_quota", "billing", "invalid api key", "unauthorized"))
 
 
 def _safe_call_provider(
@@ -730,11 +1117,21 @@ def _safe_call_provider(
     valid_files: set[str],
     scanned_version: str,
     timeout: float,
+    snippet_texts: dict[str, str] | None = None,
+    dead_keys: set[str] | None = None,
 ):
     try:
-        return prov, _call_provider(prov, prompt, valid_files, scanned_version, timeout)
+        return prov, _call_provider(prov, prompt, valid_files, scanned_version, timeout, snippet_texts=snippet_texts)
     except Exception as exc:
-        return prov, _classify_provider_error(exc, timeout, prov.api_key)
+        err_msg = _classify_provider_error(exc, timeout, prov.api_key)
+        if _is_permanent_auth_or_quota_error(err_msg):
+            fp = _key_fingerprint(prov.api_key)
+            with _DEAD_KEY_LOCK:
+                if dead_keys is not None:
+                    dead_keys.add(fp)
+                if "PYTEST_CURRENT_TEST" not in os.environ:
+                    _PERMANENT_DEAD_KEYS.add(fp)
+        return prov, err_msg
 
 
 def _review_batch(
@@ -767,7 +1164,8 @@ def _review_batch(
         gemini_key = providers[0].api_key
         groq_key = ""
 
-    valid_files = {rel for rel, _ in snippets}
+    valid_files = {rel.split(" (ROLE:", 1)[0] for rel, _ in snippets}
+    snippet_texts = {rel.split(" (ROLE:", 1)[0]: body for rel, body in snippets}
     files_list = ", ".join(sorted(valid_files))
     prompt = _build_prompt(snippets, stack_guidance=stack_guidance)
 
@@ -777,7 +1175,7 @@ def _review_batch(
     if not use_consensus or not groq_key:
         emit("ai_start", f"Layer 1 (Gemini) Q: {gemini_q}")
         try:
-            _is_vuln, findings, reasoning = _call_gemini(prompt, gemini_key, cfg.ai_model, valid_files, scanned_version, per_call_timeout)
+            _is_vuln, findings, reasoning = _call_provider(providers[0], prompt, valid_files, scanned_version, per_call_timeout, snippet_texts=snippet_texts)
             trace = {"gemini_q": gemini_q, "gemini": reasoning} if reasoning else {"gemini_q": gemini_q}
             _attach_consensus(findings, "single", trace)
             ms = int((time.monotonic() - start) * 1000)
@@ -881,7 +1279,12 @@ def run_ai_review(
     if not cfg.ai_enabled:
         return AIReviewResult("skipped", [], "AI review disabled (--no-ai or config)")
 
-    providers = discover_ai_providers(cfg)
+    with _DEAD_KEY_LOCK:
+        dead_snapshot = set(_PERMANENT_DEAD_KEYS) if "PYTEST_CURRENT_TEST" not in os.environ else set()
+    providers = [
+        p for p in discover_ai_providers(cfg)
+        if not _is_key_in_cooldown(p.api_key) and _key_fingerprint(p.api_key) not in dead_snapshot
+    ] or discover_ai_providers(cfg)
     if not providers:
         return AIReviewResult("unavailable", [], "No AI API keys set (e.g. GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY); AI review skipped")
 
